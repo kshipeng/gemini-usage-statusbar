@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Usage Statusbar HUD
 // @namespace    https://gemini.google.com/
-// @version      1.0.3
-// @description  极简微缩胶囊内嵌至 Gemini 状态栏，支持多账号一键全量并发同步、新登录账号自动探测、AF_initDataCallback 与 batchexecute 跨账号共享自校准。
+// @version      2.2.3
+// @description  环绕新版 Gemini 输入框的极简配额进度环与底部状态说明条，采用同源只读 GraphQL 静默刷新 + 官方 /usage 页自动校准，零 XHR/fetch 劫持、零盲扫探测。
 // @author       kshipeng & Gemini
 // @license      MIT
 // @match        https://gemini.google.com/*
@@ -19,21 +19,32 @@
 (function () {
     'use strict';
 
-    const SCRIPT_VERSION = `v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '1.0.3'}`;
+    const SCRIPT_VERSION = `v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '2.2.3'}`;
     const STORAGE_PREFIX = 'gemini_usage_sync_payload_v38_';
     const REGISTRY_KEY = 'gemini_usage_multi_registry_v38';
-    const SSR_PROFILE_KEY = 'gemini_usage_ssr_profile_v38';
-    const GLOBAL_RPC_PROFILE_KEY = 'gemini_usage_rpc_profile_global_v38';
     const CFG_STORAGE_KEY = 'gemini_usage_statusbar_cfg_v38';
+    const GQL_PROFILE_KEY = 'gemini_usage_gql_profile_v2';
+    const SYNC_INTENT_KEY = 'gemini_usage_official_tab_intent_v2';
+    const SYNC_LOCK_KEY = 'gemini_usage_official_sync_lock_v2';
+    const LAST_AUTO_SYNC_KEY = 'gemini_usage_last_auto_sync_v2';
     const CHANNEL_NAME = 'gemini_usage_broadcast_v38';
-    const MAX_PROBE_SLOT = 4;
-    const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
+    const SYNC_INTENT_TTL_MS = 20000;
+    const SYNC_TAB_TIMEOUT_MS = 13000;
+    const AUTO_SYNC_COOLDOWN_MS = 10000;
+    const MULTI_SYNC_GAP_MS = 450;
+
+    const DEFAULT_GQL_PROFILE = {
+        querySignature: '2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=',
+        variables: '{"includeUsageLimits":true,"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER","GEMINI_USAGE_SETTINGS_AI_CREDITS_UPSELL_CARD","GEMINI_USAGE_SETTINGS_UPGRADE_AND_CREDITS_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[{"recommendationSurface":{"rpOnramp":"GEMINI_CHAT_USAGE_LIMITS_UPSELL","version":"1"},"maxRecommendationCount":1}]}}'
+    };
+
+    const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(CHANNEL_NAME) : null;
     const isUsagePage = /^(\/u\/\d+)?\/usage(\/|$|\?)/.test(window.location.pathname);
     const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
     // =========================================================================
-    // 0. 通用存储封装与 WIZ_global_data 身份提取
+    // 0. 通用存储封装与只读账号上下文识别
     // =========================================================================
     function readStore(key, fallback = null, preferGm = true) {
         try {
@@ -51,55 +62,68 @@
         try { localStorage.setItem(key, serialized); } catch (_) {}
     }
 
-    const WIZ_FIELD_MAP = [
-        ['email', 'oPEP7c', true],
-        ['gaiaId', 'S06Grb', false],
-        ['atToken', 'SNlM0e', false],
-        ['bl', 'cfb2h', false],
-        ['fSid', 'FdrFJe', false]
-    ];
+    function readGmOnly(key, fallback = null) {
+        try {
+            if (typeof GM_getValue === 'function') {
+                const raw = GM_getValue(key);
+                if (raw) return JSON.parse(raw);
+            }
+        } catch (_) {}
+        return fallback;
+    }
+
+    function writeGmOnly(key, value) {
+        try {
+            if (typeof GM_setValue === 'function') {
+                GM_setValue(key, JSON.stringify(value));
+            }
+        } catch (_) {}
+    }
 
     function unescapeWizString(str) {
         return str ? str.replace(/\\u0040/gi, '@').replace(/\\"/g, '"').trim() : '';
     }
 
-    function extractWizFromRawHtml(html) {
-        const meta = { email: '', gaiaId: '', atToken: '', bl: '', fSid: '' };
-        if (!html || typeof html !== 'string') return meta;
-        for (const [prop, wizKey, lower] of WIZ_FIELD_MAP) {
-            const m = html.match(new RegExp(`"${wizKey}"\\s*:\\s*"([^"]+)"`));
-            if (m) {
-                const val = unescapeWizString(m[1]);
-                meta[prop] = lower ? val.toLowerCase() : val;
-            }
-        }
-        return meta;
-    }
+    let cachedScriptIdentity = null;
+    let cachedScriptIdentityPath = '';
 
-    function extractWizMetadata(doc = document, win = pageWin) {
-        const meta = { email: '', gaiaId: '', atToken: '', bl: '', fSid: '' };
+    function extractIdentityMetadata(doc = document, win = pageWin) {
+        const meta = { email: '', gaiaId: '' };
         try {
             const wiz = win && win.WIZ_global_data;
             if (wiz && typeof wiz === 'object') {
-                for (const [prop, wizKey, lower] of WIZ_FIELD_MAP) {
-                    if (typeof wiz[wizKey] === 'string') {
-                        const val = unescapeWizString(wiz[wizKey]);
-                        meta[prop] = lower ? val.toLowerCase() : val;
-                    }
-                }
+                if (typeof wiz.oPEP7c === 'string') meta.email = unescapeWizString(wiz.oPEP7c).toLowerCase();
+                if (typeof wiz.S06Grb === 'string') meta.gaiaId = unescapeWizString(wiz.S06Grb);
             }
         } catch (_) {}
 
-        if ((!meta.email || !meta.atToken) && doc && doc.querySelectorAll) {
+        // 只要从 WIZ_global_data 拿到任一身份标识即直接返回，避免每次点击扫描全页 <script>
+        if (meta.email || meta.gaiaId) return meta;
+
+        const curPath = (win && win.location && win.location.pathname) || '';
+        if (doc === document && cachedScriptIdentity && cachedScriptIdentityPath === curPath) {
+            return Object.assign({}, cachedScriptIdentity);
+        }
+
+        if (doc && doc.querySelectorAll) {
             for (const s of doc.querySelectorAll('script')) {
                 const txt = s.textContent || '';
-                if (!txt.includes('WIZ_global_data') && !txt.includes('oPEP7c') && !txt.includes('SNlM0e')) continue;
-                const parsed = extractWizFromRawHtml(txt);
-                for (const [prop] of WIZ_FIELD_MAP) {
-                    if (!meta[prop] && parsed[prop]) meta[prop] = parsed[prop];
+                if (!txt.includes('oPEP7c') && !txt.includes('S06Grb')) continue;
+                if (!meta.email) {
+                    const m = txt.match(/"oPEP7c"\s*:\s*"([^"]+)"/);
+                    if (m) meta.email = unescapeWizString(m[1]).toLowerCase();
                 }
-                if (meta.email && meta.atToken) break;
+                if (!meta.gaiaId) {
+                    const m = txt.match(/"S06Grb"\s*:\s*"([^"]+)"/);
+                    if (m) meta.gaiaId = unescapeWizString(m[1]);
+                }
+                if (meta.email && meta.gaiaId) break;
             }
+        }
+
+        if (doc === document) {
+            cachedScriptIdentity = Object.assign({}, meta);
+            cachedScriptIdentityPath = curPath;
         }
         return meta;
     }
@@ -110,22 +134,19 @@
         return `${local.length <= 2 ? local[0] : local.slice(0, 2)}***@${domain}`;
     }
 
-    function buildContextFromWizAndSlot(wiz, slotIndex) {
+    function buildAccountContext(identity, slotIndex) {
         const idx = Number.isInteger(slotIndex) ? slotIndex : (parseInt(slotIndex, 10) || 0);
         const slotTag = `u${idx}`;
-        const identityKey = wiz.email || wiz.gaiaId || slotTag;
+        const identityKey = identity.email || identity.gaiaId || slotTag;
         const safeKey = identityKey.replace(/[^a-z0-9@._-]/gi, '_');
-        const masked = maskEmail(wiz.email);
+        const masked = maskEmail(identity.email);
 
         return {
             accountId: safeKey,
             slotIndex: idx,
             slotTag,
-            email: wiz.email || '',
-            gaiaId: wiz.gaiaId || '',
-            atToken: wiz.atToken || '',
-            bl: wiz.bl || '',
-            fSid: wiz.fSid || '',
+            email: identity.email || '',
+            gaiaId: identity.gaiaId || '',
             displayLabel: masked ? `${slotTag} · ${masked}` : slotTag,
             storageKey: `${STORAGE_PREFIX}${safeKey}`,
             usageUrl: `${window.location.origin}/u/${idx}/usage`,
@@ -135,31 +156,34 @@
 
     function resolveAccountContext(doc = document, win = pageWin) {
         let slotIndex = 0;
-        const menuAnchor = doc.querySelector(
-            'a[data-test-id="mobile-usage-metrics-button"], a[data-test-id*="usage-metrics"], a[href$="/usage"]'
-        );
-        const anchorMatch = menuAnchor && (menuAnchor.getAttribute('href') || '').match(/^\/u\/(\d+)\/usage/);
-        if (anchorMatch) {
-            slotIndex = parseInt(anchorMatch[1], 10);
+        const loc = (win && win.location) || window.location;
+        const pathMatch = loc.pathname.match(/^\/u\/(\d+)(\/|$)/);
+        const authUser = new URLSearchParams(loc.search).get('authuser');
+
+        if (pathMatch) {
+            slotIndex = parseInt(pathMatch[1], 10);
+        } else if (authUser && /^\d+$/.test(authUser)) {
+            slotIndex = parseInt(authUser, 10);
         } else {
-            const loc = win.location || window.location;
-            const pathMatch = loc.pathname.match(/^\/u\/(\d+)(\/|$)/);
-            const authUser = new URLSearchParams(loc.search).get('authuser');
-            if (pathMatch) slotIndex = parseInt(pathMatch[1], 10);
-            else if (authUser && /^\d+$/.test(authUser)) slotIndex = parseInt(authUser, 10);
+            const menuAnchor = doc.querySelector(
+                'a[data-test-id="mobile-usage-metrics-button"], a[data-test-id*="usage-metrics"], a[href$="/usage"]'
+            );
+            const anchorMatch = menuAnchor && (menuAnchor.getAttribute('href') || '').match(/^\/u\/(\d+)\/usage/);
+            if (anchorMatch) slotIndex = parseInt(anchorMatch[1], 10);
         }
-        return buildContextFromWizAndSlot(extractWizMetadata(doc, win), slotIndex);
+
+        return buildAccountContext(extractIdentityMetadata(doc, win), slotIndex);
     }
 
     // =========================================================================
-    // 1. 多账号全局注册表
+    // 1. 多账号注册表（仅登记用户实际访问过的账号，不主动探测槽位）
     // =========================================================================
     function readAccountRegistry() {
         const gmMap = readStore(REGISTRY_KEY, {}, true) || {};
         const lsMap = readStore(REGISTRY_KEY, {}, false) || {};
         const merged = Object.assign({}, lsMap);
         for (const [k, v] of Object.entries(gmMap)) {
-            if (!merged[k] || (v && v.timestamp > (merged[k].timestamp || 0))) {
+            if (!merged[k] || (v && (v.timestamp || 0) >= (merged[k].timestamp || 0))) {
                 merged[k] = v;
             }
         }
@@ -170,34 +194,159 @@
         writeStore(REGISTRY_KEY, regMap, true);
     }
 
-    function upsertRegistryEntry(payload) {
+    function deduplicateSlotOwnership(reg, activeAccountId, slotIdx) {
+        if (!Number.isInteger(slotIdx)) return;
+        const placeholderKey = `u${slotIdx}`;
+        if (activeAccountId !== placeholderKey && reg[placeholderKey] && !reg[placeholderKey].email) {
+            delete reg[placeholderKey];
+        }
+        for (const [k, entry] of Object.entries(reg)) {
+            if (k !== activeAccountId && entry && entry.slotIndex === slotIdx) {
+                entry.slotIndex = null;
+                entry.slotTag = '离槽';
+                const m = maskEmail(entry.email || '');
+                if (m) entry.displayLabel = `离槽 · ${m}`;
+            }
+        }
+    }
+
+    function registerAccountVisited(ctx) {
+        if (!ctx || !ctx.accountId) return;
+        const reg = readAccountRegistry();
+        const prev = reg[ctx.accountId] || {};
+        const masked = maskEmail(ctx.email || prev.email || '');
+        const slotIdx = ctx.slotIndex ?? prev.slotIndex ?? 0;
+        const slotTag = `u${slotIdx}`;
+
+        deduplicateSlotOwnership(reg, ctx.accountId, slotIdx);
+
+        reg[ctx.accountId] = Object.assign({}, prev, {
+            accountId: ctx.accountId,
+            slotIndex: slotIdx,
+            slotTag,
+            email: ctx.email || prev.email || '',
+            displayLabel: masked ? `${slotTag} · ${masked}` : (ctx.displayLabel || prev.displayLabel || ctx.accountId),
+            badgeStr: prev.badgeStr || '',
+            domBadgeStr: prev.domBadgeStr || '',
+            usageUrl: `${window.location.origin}/u/${slotIdx}/usage`,
+            appUrl: `${window.location.origin}/u/${slotIdx}/app`,
+            current: prev.current || null,
+            weekly: prev.weekly || null,
+            updatedStr: prev.updatedStr || '',
+            timestamp: prev.timestamp || 0
+        });
+        writeAccountRegistry(reg);
+    }
+
+    function upsertRegistryEntry(payload, fromLiveOwner = false) {
         if (!payload || !payload.accountId || !payload.current || !payload.weekly) return;
         const reg = readAccountRegistry();
         const prev = reg[payload.accountId] || {};
         const slotIdx = payload.slotIndex ?? prev.slotIndex ?? 0;
-        const slotTag = payload.slotTag || prev.slotTag || `u${slotIdx}`;
+        const hasSlot = Number.isInteger(slotIdx);
+        const slotTag = payload.slotTag || prev.slotTag || (hasSlot ? `u${slotIdx}` : '离槽');
         const email = payload.email || prev.email || '';
         const masked = maskEmail(email);
 
+        if (fromLiveOwner && hasSlot) {
+            deduplicateSlotOwnership(reg, payload.accountId, slotIdx);
+        }
+
         reg[payload.accountId] = {
             accountId: payload.accountId,
-            slotIndex: slotIdx,
+            slotIndex: hasSlot ? slotIdx : null,
             slotTag,
             email,
             displayLabel: masked ? `${slotTag} · ${masked}` : (payload.displayLabel || prev.displayLabel || payload.accountId),
-            badgeStr: payload.badgeStr || prev.badgeStr || 'PRO',
-            usageUrl: payload.usageUrl || `${window.location.origin}/u/${slotIdx}/usage`,
-            appUrl: payload.appUrl || `${window.location.origin}/u/${slotIdx}/app`,
+            badgeStr: payload.badgeStr || prev.badgeStr || '',
+            domBadgeStr: payload.domBadgeStr || prev.domBadgeStr || '',
+            usageUrl: payload.usageUrl || (hasSlot ? `${window.location.origin}/u/${slotIdx}/usage` : '/usage'),
+            appUrl: payload.appUrl || (hasSlot ? `${window.location.origin}/u/${slotIdx}/app` : '/app'),
             current: payload.current,
             weekly: payload.weekly,
-            updatedStr: payload.updatedStr || 'DOM水合',
+            updatedStr: payload.updatedStr || '官方页同步',
             timestamp: payload.timestamp || Date.now()
         };
         writeAccountRegistry(reg);
     }
 
     // =========================================================================
-    // 2. 重置时间解析与倒计时格式化
+    // 2. 本地同步意图管理（仅存在油猴本地存储，绝不污染官方 URL）
+    // =========================================================================
+    function pruneIntents(map, now = Date.now()) {
+        const clean = {};
+        for (const [k, v] of Object.entries(map || {})) {
+            if (v && typeof v.expiresAt === 'number' && v.expiresAt > now) {
+                clean[k] = v;
+            }
+        }
+        return clean;
+    }
+
+    function setLocalSyncIntent(ctx) {
+        const now = Date.now();
+        const intents = pruneIntents(readGmOnly(SYNC_INTENT_KEY, {}), now);
+        intents[String(ctx.slotIndex)] = {
+            slotIndex: ctx.slotIndex,
+            accountId: ctx.accountId,
+            createdAt: now,
+            expiresAt: now + SYNC_INTENT_TTL_MS
+        };
+        writeGmOnly(SYNC_INTENT_KEY, intents);
+    }
+
+    function clearLocalSyncIntent(slotIndex) {
+        const intents = pruneIntents(readGmOnly(SYNC_INTENT_KEY, {}));
+        const key = String(slotIndex);
+        if (intents[key]) {
+            delete intents[key];
+            writeGmOnly(SYNC_INTENT_KEY, intents);
+        }
+    }
+
+    function consumeLocalSyncIntent(slotIndex) {
+        const now = Date.now();
+        const intents = pruneIntents(readGmOnly(SYNC_INTENT_KEY, {}), now);
+        const key = String(slotIndex);
+        const matched = intents[key] || null;
+        if (matched) {
+            delete intents[key];
+            writeGmOnly(SYNC_INTENT_KEY, intents);
+        }
+        return matched;
+    }
+
+    function acquireSyncLock(accountId) {
+        const now = Date.now();
+        const lock = readGmOnly(SYNC_LOCK_KEY, null);
+        if (lock && lock.accountId === accountId && lock.expiresAt > now) {
+            return false;
+        }
+        writeGmOnly(SYNC_LOCK_KEY, { accountId, expiresAt: now + SYNC_TAB_TIMEOUT_MS + 2000 });
+        return true;
+    }
+
+    function releaseSyncLock(accountId) {
+        const lock = readGmOnly(SYNC_LOCK_KEY, null);
+        if (!lock || lock.accountId === accountId) {
+            writeGmOnly(SYNC_LOCK_KEY, null);
+        }
+    }
+
+    function canAutoSyncAccount(accountId) {
+        const map = readGmOnly(LAST_AUTO_SYNC_KEY, {}) || {};
+        const lastAt = map[accountId] || 0;
+        return Date.now() - lastAt >= AUTO_SYNC_COOLDOWN_MS;
+    }
+
+    function markAutoSyncAccount(accountId) {
+        const map = readGmOnly(LAST_AUTO_SYNC_KEY, {}) || {};
+        map[accountId] = Date.now();
+        writeGmOnly(LAST_AUTO_SYNC_KEY, map);
+    }
+
+    // =========================================================================
+    // 3. 重置时间解析与倒计时格式化
     // =========================================================================
     function parseResetToEpoch(resetText, refTimeMs = Date.now()) {
         if (!resetText || typeof resetText !== 'string') return null;
@@ -270,7 +419,7 @@
         const suffix = rawClockStr ? ` (${rawClockStr} 重置)` : '';
         const p = calcRemainingParts(targetMs);
         if (!p) return rawClockStr ? `重置时间：${rawClockStr}` : '重置时间：--';
-        if (p.expired) return `已到达重置时间，即将刷新...${suffix}`;
+        if (p.expired) return `已到达重置时间，可刷新同步${suffix}`;
         const msStr = `${String(p.m).padStart(2, '0')}分 ${String(p.s).padStart(2, '0')}秒${suffix}`;
         if (p.d > 0) return `剩余 ${p.d}天 ${p.h}小时 ${msStr}`;
         if (p.h > 0) return `剩余 ${p.h}小时 ${msStr}`;
@@ -285,12 +434,12 @@
     }
 
     // =========================================================================
-    // 3. DOM 提取、AF_initDataCallback 状态机与跨账号共享坐标校准
+    // 4. 官方 /usage 页面纯只读 DOM 提取与广播
     // =========================================================================
-    function extractMetricsFromDoc(doc, explicitCtx, sourceOverride) {
+    function extractMetricsFromDoc(doc, explicitCtx, sourceLabel = '官方页同步') {
         if (!doc || typeof doc.querySelector !== 'function') return null;
-        const curNode = doc.querySelector('[data-testid="current-usage"]');
-        const weekNode = doc.querySelector('[data-testid="weekly-usage"]');
+        const curNode = doc.querySelector('[data-testid="current-usage"], [data-test-id="current-usage"]');
+        const weekNode = doc.querySelector('[data-testid="weekly-usage"], [data-test-id="weekly-usage"]');
         if (!curNode && !weekNode) return null;
 
         const nowMs = Date.now();
@@ -335,9 +484,7 @@
         const weekly = parseSection(weekNode);
         if (current.pct === null && weekly.pct === null) return null;
 
-        const updatedStr = sourceOverride || 'DOM水合';
-
-        let badgeStr = 'PRO';
+        let badgeStr = '';
         const h1 = doc.querySelector('header h1');
         if (h1 && h1.parentElement) {
             for (const sp of h1.parentElement.querySelectorAll('span')) {
@@ -359,317 +506,115 @@
             appUrl: finalCtx.appUrl,
             current,
             weekly,
-            updatedStr,
+            updatedStr: sourceLabel,
             badgeStr,
+            domBadgeStr: badgeStr,
             timestamp: nowMs
         };
     }
 
-    function parseAfInitDataBlocks(html) {
-        const blocks = {};
-        if (!html || typeof html !== 'string') return blocks;
-        let searchPos = 0;
-        const marker = 'AF_initDataCallback(';
-
-        while (true) {
-            const idx = html.indexOf(marker, searchPos);
-            if (idx === -1) break;
-            searchPos = idx + marker.length;
-
-            const headSlice = html.slice(searchPos, searchPos + 220);
-            const keyMatch = headSlice.match(/key\s*:\s*['"]([^'"]+)['"]/);
-            const dataMatch = headSlice.match(/data\s*:\s*/);
-            if (!keyMatch || !dataMatch) continue;
-
-            const dataStart = searchPos + dataMatch.index + dataMatch[0].length;
-            const firstChar = html[dataStart];
-            if (firstChar !== '[' && firstChar !== '{') continue;
-
-            let depth = 0, inStr = false, escape = false, endPos = -1;
-            const maxScan = Math.min(html.length, dataStart + 300000);
-
-            for (let i = dataStart; i < maxScan; i++) {
-                const ch = html[i];
-                if (escape) { escape = false; continue; }
-                if (inStr) {
-                    if (ch === '\\') escape = true;
-                    else if (ch === '"') inStr = false;
-                    continue;
-                }
-                if (ch === '"') inStr = true;
-                else if (ch === '[' || ch === '{') depth++;
-                else if (ch === ']' || ch === '}') {
-                    if (--depth === 0) { endPos = i + 1; break; }
-                }
-            }
-
-            if (endPos !== -1) {
-                try { blocks[keyMatch[1]] = JSON.parse(html.slice(dataStart, endPos)); } catch (_) {}
-                searchPos = endPos;
-            }
-        }
-        return blocks;
-    }
-
-    function unwrapBatchExecutePayloads(rawText) {
-        const results = [];
-        if (!rawText || typeof rawText !== 'string') return results;
-        for (const rawLine of rawText.split('\n')) {
-            const line = rawLine.trim();
-            if (!line.startsWith('[[')) continue;
-            try {
-                const outer = JSON.parse(line);
-                if (!Array.isArray(outer)) continue;
-                for (const item of outer) {
-                    if (Array.isArray(item) && item[0] === 'wrb.fr' && typeof item[2] === 'string') {
-                        results.push({ rpcId: item[1], data: JSON.parse(item[2]) });
-                    }
-                }
-            } catch (_) {}
-        }
-        return results;
-    }
-
-    function getByPath(root, pathArr) {
-        return pathArr.reduce((acc, k) => (acc != null ? acc[k] : undefined), root);
-    }
-
-    function findCalibrationPaths(jsonTree, domMetrics) {
-        const curPct = domMetrics.current && domMetrics.current.pct;
-        const weekPct = domMetrics.weekly && domMetrics.weekly.pct;
-        const curResetAt = domMetrics.current && domMetrics.current.resetAt;
-        const weekResetAt = domMetrics.weekly && domMetrics.weekly.resetAt;
-        if (!curPct && !weekPct) return null;
-
-        let curPctPath = null, curPctScale = 1;
-        let weekPctPath = null, weekPctScale = 1;
-        let curResetPath = null, curResetUnit = 1;
-        let weekResetPath = null, weekResetUnit = 1;
-
-        const targetCurSec = curResetAt ? Math.floor(curResetAt / 1000) : null;
-        const targetWeekSec = weekResetAt ? Math.floor(weekResetAt / 1000) : null;
-
-        let visited = 0;
-        function walk(node, path) {
-            if (visited > 5000 || node === null || node === undefined) return;
-            visited++;
-
-            if (typeof node === 'number') {
-                if (curPct > 0 && !curPctPath) {
-                    if (Math.abs(node - curPct) < 0.05) { curPctPath = path; curPctScale = 1; }
-                    else if (node > 0 && node <= 1 && Math.abs(node * 100 - curPct) < 0.1) { curPctPath = path; curPctScale = 100; }
-                } else if (weekPct > 0 && !weekPctPath && (!curPctPath || path.join('.') !== curPctPath.join('.'))) {
-                    if (Math.abs(node - weekPct) < 0.05) { weekPctPath = path; weekPctScale = 1; }
-                    else if (node > 0 && node <= 1 && Math.abs(node * 100 - weekPct) < 0.1) { weekPctPath = path; weekPctScale = 100; }
-                }
-
-                if (targetCurSec && !curResetPath) {
-                    if (Math.abs(node - targetCurSec) <= 120) { curResetPath = path; curResetUnit = 1000; }
-                    else if (Math.abs(node - curResetAt) <= 120000) { curResetPath = path; curResetUnit = 1; }
-                }
-                if (targetWeekSec && !weekResetPath) {
-                    if (Math.abs(node - targetWeekSec) <= 120) { weekResetPath = path; weekResetUnit = 1000; }
-                    else if (Math.abs(node - weekResetAt) <= 120000) { weekResetPath = path; weekResetUnit = 1; }
-                }
-                return;
-            }
-
-            if (Array.isArray(node)) {
-                for (let i = 0; i < node.length; i++) walk(node[i], path.concat(i));
-            } else if (typeof node === 'object') {
-                for (const k of Object.keys(node)) walk(node[k], path.concat(k));
-            }
-        }
-
-        walk(jsonTree, []);
-        return (curPctPath && weekPctPath && curResetPath)
-            ? { curPctPath, curPctScale, weekPctPath, weekPctScale, curResetPath, curResetUnit, weekResetPath, weekResetUnit }
-            : null;
-    }
-
-    function buildMetricsFromCalibratedTree(tree, coords, ctx, sourceLabel, badgeStr) {
-        if (!tree || !coords) return null;
-        const rawCurPct = getByPath(tree, coords.curPctPath);
-        const rawWeekPct = getByPath(tree, coords.weekPctPath);
-        const rawCurReset = getByPath(tree, coords.curResetPath);
-        const rawWeekReset = coords.weekResetPath ? getByPath(tree, coords.weekResetPath) : null;
-
-        if (typeof rawCurPct !== 'number' || typeof rawWeekPct !== 'number') return null;
-        const curPct = Math.round(rawCurPct * (coords.curPctScale || 1) * 10) / 10;
-        const weekPct = Math.round(rawWeekPct * (coords.weekPctScale || 1) * 10) / 10;
-        if (curPct < 0 || curPct > 100 || weekPct < 0 || weekPct > 100) return null;
-
-        const curResetAt = typeof rawCurReset === 'number' ? rawCurReset * (coords.curResetUnit || 1) : null;
-        const weekResetAt = typeof rawWeekReset === 'number' ? rawWeekReset * (coords.weekResetUnit || 1) : null;
-        if (curResetAt && curResetAt < Date.now() - 86400000 * 7) return null;
-
-        const curClock = formatEpochToRawClock(curResetAt);
-        const weekClock = formatEpochToRawClock(weekResetAt);
-
-        return {
-            accountId: ctx.accountId,
-            slotIndex: ctx.slotIndex,
-            slotTag: ctx.slotTag,
-            email: ctx.email,
-            displayLabel: ctx.displayLabel,
-            usageUrl: ctx.usageUrl,
-            appUrl: ctx.appUrl,
-            current: { pct: curPct, resetText: curClock ? `重置时间：${curClock}` : '重置时间：--', rawClock: curClock, resetAt: curResetAt },
-            weekly: { pct: weekPct, resetText: weekClock ? `重置时间：${weekClock}` : '重置时间：--', rawClock: weekClock, resetAt: weekResetAt },
-            updatedStr: sourceLabel,
-            badgeStr: badgeStr || 'PRO',
-            timestamp: Date.now()
-        };
-    }
-
-    function tryExtractFromAfInitData(html, ctx) {
-        const ssrProfile = readStore(SSR_PROFILE_KEY);
-        if (!ssrProfile || !ssrProfile.dsKey || !ssrProfile.coords) return null;
-        if (ctx.bl && ssrProfile.bl && ctx.bl !== ssrProfile.bl) return null;
-
-        const blocks = parseAfInitDataBlocks(html);
-        const targetTree = blocks[ssrProfile.dsKey];
-        return targetTree ? buildMetricsFromCalibratedTree(targetTree, ssrProfile.coords, ctx, 'SSR直出', ssrProfile.badgeStr) : null;
-    }
-
-    function calibrateAfInitDataFromHtml(html, domMetrics, blVersion) {
-        if (!html || !domMetrics) return;
-        const blocks = parseAfInitDataBlocks(html);
-        for (const [dsKey, tree] of Object.entries(blocks)) {
-            const coords = findCalibrationPaths(tree, domMetrics);
-            if (coords) {
-                writeStore(SSR_PROFILE_KEY, {
-                    bl: blVersion || '',
-                    dsKey,
-                    coords,
-                    badgeStr: domMetrics.badgeStr || 'PRO',
-                    calibratedAt: Date.now()
-                });
-                return;
-            }
-        }
-    }
-
-    function parseMetricsFromRawHtml(html, ctx) {
-        if (!html) return null;
-        const ssrData = tryExtractFromAfInitData(html, ctx);
-        if (ssrData) return ssrData;
-        if (!html.includes('current-usage') && !html.includes('weekly-usage')) return null;
-
+    function captureUsageGqlProfileFromPerformance() {
         try {
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-            return extractMetricsFromDoc(doc, ctx, 'HTML直出');
-        } catch (_) {
-            return null;
-        }
+            if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return;
+            const entries = performance.getEntriesByType('resource');
+            for (let i = entries.length - 1; i >= 0; i--) {
+                const name = entries[i] && entries[i].name;
+                if (!name || !name.includes('GEMINI_WEB_GRAPHQL/executeQuery') || !name.includes('includeUsageLimits')) continue;
+                const u = new URL(name);
+                const sig = u.searchParams.get('query_signature');
+                const vars = u.searchParams.get('variables');
+                if (sig) {
+                    writeStore(GQL_PROFILE_KEY, {
+                        querySignature: sig,
+                        variables: vars || DEFAULT_GQL_PROFILE.variables,
+                        updatedAt: Date.now()
+                    }, true);
+                    return;
+                }
+            }
+        } catch (_) {}
     }
 
-    function publishUsageData(payload) {
+    function publishUsageData(payload, fromLiveOwner = false) {
         if (!payload || !payload.accountId) return;
-        upsertRegistryEntry(payload);
+        upsertRegistryEntry(payload, fromLiveOwner);
         writeStore(`${STORAGE_PREFIX}${payload.accountId}`, payload, true);
         if (bc) {
             try { bc.postMessage({ type: 'GEMINI_HUD_DATA', payload }); } catch (_) {}
         }
-        if (window.parent && window.parent !== window) {
-            try { window.parent.postMessage({ type: 'GEMINI_HUD_DATA', payload }, window.location.origin); } catch (_) {}
-        }
     }
 
     // =========================================================================
-    // 模式 A：/usage 子页面 Worker 模式
+    // 模式 A：官方 /usage 页面 —— 零网络劫持、纯只读 DOM 提取与签名自校准
     // =========================================================================
     if (isUsagePage) {
-        const params = new URLSearchParams(window.location.search);
-        const workerMode = params.get('hud_worker');
         const pageCtx = resolveAccountContext(document, pageWin);
-        const explicitAcc = params.get('hud_acc');
-        const explicitSlot = params.get('hud_slot');
-        if (explicitAcc) pageCtx.accountId = explicitAcc;
-        if (explicitSlot && /^\d+$/.test(explicitSlot)) {
-            pageCtx.slotIndex = parseInt(explicitSlot, 10);
-            pageCtx.slotTag = `u${pageCtx.slotIndex}`;
-        }
+        const syncIntent = consumeLocalSyncIntent(pageCtx.slotIndex);
+        const shouldAutoClose = !!syncIntent;
 
-        const capturedRpcs = [];
-        try {
-            if (pageWin.XMLHttpRequest && !pageWin.XMLHttpRequest.__hudUsageRpcHooked) {
-                const origOpen = pageWin.XMLHttpRequest.prototype.open;
-                const origSend = pageWin.XMLHttpRequest.prototype.send;
-                pageWin.XMLHttpRequest.prototype.open = function (method, url) {
-                    this.__hudUrl = typeof url === 'string' ? url : '';
-                    return origOpen.apply(this, arguments);
-                };
-                pageWin.XMLHttpRequest.prototype.send = function (body) {
-                    if (this.__hudUrl && this.__hudUrl.includes('batchexecute') && typeof body === 'string') {
-                        const reqUrl = this.__hudUrl;
-                        this.addEventListener('load', () => {
-                            try { capturedRpcs.push({ url: reqUrl, body, response: this.responseText }); } catch (_) {}
-                        });
-                    }
-                    return origSend.apply(this, arguments);
-                };
-                pageWin.XMLHttpRequest.__hudUsageRpcHooked = true;
-            }
-        } catch (_) {}
+        let completed = false;
+        let obs = null;
+        let timer = null;
 
-        if (workerMode === 'tab') document.title = `↻ 同步用量 (${pageCtx.displayLabel})...`;
-
-        let completed = false, obs = null, timer = null;
-        const cleanupWorker = () => {
+        const cleanupObserver = () => {
             if (timer) { clearInterval(timer); timer = null; }
             if (obs) { obs.disconnect(); obs = null; }
         };
 
-        const tryExtractAndFinish = () => {
+        const tryExtractAndPublish = () => {
             if (completed) return;
-            const data = extractMetricsFromDoc(document, pageCtx);
-            if (!data) return;
-            completed = true;
-            cleanupWorker();
-            try { calibrateAfInitDataFromHtml(document.documentElement.innerHTML, data, pageCtx.bl); } catch (_) {}
-            publishUsageData(data);
-            if (window.parent && window.parent !== window && capturedRpcs.length > 0) {
-                try {
-                    window.parent.postMessage({
-                        type: 'GEMINI_HUD_RPC_CAPTURE',
-                        accountId: data.accountId,
-                        bl: pageCtx.bl,
-                        rpcs: capturedRpcs,
-                        domMetrics: data
-                    }, window.location.origin);
-                } catch (_) {}
+            const liveCtx = resolveAccountContext(document, pageWin);
+            if (!liveCtx.email && !liveCtx.gaiaId && syncIntent && syncIntent.accountId) {
+                liveCtx.accountId = syncIntent.accountId;
             }
-            if (workerMode === 'tab') setTimeout(() => window.close(), 120);
+            const data = extractMetricsFromDoc(document, liveCtx, shouldAutoClose ? '官方后台页' : '官方原生页');
+            if (!data) return;
+
+            completed = true;
+            cleanupObserver();
+            captureUsageGqlProfileFromPerformance();
+            publishUsageData(data, Boolean(liveCtx.email || liveCtx.gaiaId));
+
+            if (shouldAutoClose && document.visibilityState === 'hidden') {
+                setTimeout(() => {
+                    try { window.close(); } catch (_) {}
+                }, 150);
+            }
         };
 
-        obs = new MutationObserver(tryExtractAndFinish);
+        obs = new MutationObserver(tryExtractAndPublish);
         obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-        timer = setInterval(tryExtractAndFinish, 150);
-        tryExtractAndFinish();
+        timer = setInterval(tryExtractAndPublish, 200);
+        tryExtractAndPublish();
 
         setTimeout(() => {
-            cleanupWorker();
-            if (workerMode === 'tab' && !completed) window.close();
-        }, 9500);
+            cleanupObserver();
+            if (shouldAutoClose && !completed && document.visibilityState === 'hidden') {
+                try { window.close(); } catch (_) {}
+            }
+        }, SYNC_TAB_TIMEOUT_MS);
         return;
     }
 
     // =========================================================================
-    // 模式 B：Gemini 聊天主页面
+    // 模式 B：Gemini 聊天主页面（新版 StyleX UI + 旧版 Angular 兜底）
     // =========================================================================
     if (window.self !== window.top) return;
 
     let currentCtx = resolveAccountContext(document, pageWin);
+    registerAccountVisited(currentCtx);
 
     const defaultConfig = {
-        intervalSec: 300,
+        intervalSec: 0,
         refreshOnSend: true,
         warnThreshold: 70,
         dangerThreshold: 90
     };
 
     const config = Object.assign({}, defaultConfig, readStore(CFG_STORAGE_KEY, {}, false));
+    if (config.intervalSec > 0 && config.intervalSec < 300) {
+        config.intervalSec = 300;
+    }
     const saveConfig = () => writeStore(CFG_STORAGE_KEY, config, false);
 
     function getSeverityLevel(pct) {
@@ -677,6 +622,21 @@
         if (pct >= config.dangerThreshold) return 'danger';
         if (pct >= config.warnThreshold) return 'warn';
         return 'normal';
+    }
+
+    function detectLightTheme() {
+        const candidates = [document.body, document.documentElement];
+        for (const node of candidates) {
+            if (!node) continue;
+            const bg = getComputedStyle(node).backgroundColor || '';
+            const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+            if (!m) continue;
+            const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1;
+            if (alpha < 0.1) continue;
+            const lum = 0.299 * parseInt(m[1], 10) + 0.587 * parseInt(m[2], 10) + 0.114 * parseInt(m[3], 10);
+            return lum > 140;
+        }
+        return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
     }
 
     function el(tag, attrs = {}, children = []) {
@@ -694,190 +654,334 @@
     }
 
     // -------------------------------------------------------------------------
-    // 宿主 1：微缩胶囊
+    // 宿主 1：底部微缩说明条（位于免责声明上方，不挤占输入框内部空间）
     // -------------------------------------------------------------------------
     const pillHost = el('div', {
         id: 'gemini-usage-pill-host',
-        style: { display: 'inline-flex', alignItems: 'center', marginLeft: '4px', verticalAlign: 'middle' }
+        style: {
+            position: 'relative',
+            zIndex: '5',
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            width: '100%',
+            margin: '3px 0 0 0',
+            lineHeight: '1',
+            pointerEvents: 'none',
+            boxSizing: 'border-box'
+        }
     });
     const pillShadow = pillHost.attachShadow({ mode: 'open' });
 
     const pillStyle = el('style', {
         text: `
-            :host { font-family: 'Google Sans', Roboto, -apple-system, BlinkMacSystemFont, sans-serif; font-size: 11.5px; user-select: none; }
+            :host { font-family: 'Google Sans', Roboto, -apple-system, BlinkMacSystemFont, sans-serif; font-size: 11px; user-select: none; }
             .usage-pill {
-                position: relative; display: inline-flex; align-items: center; gap: 5px;
-                height: 28px; padding: 0 9px; border-radius: 14px;
-                background: rgba(168, 199, 250, 0.06); border: 1px solid rgba(168, 199, 250, 0.18);
-                color: #c4c7c5; cursor: pointer; transition: background 0.2s, border-color 0.2s, color 0.2s;
-                white-space: nowrap; overflow: hidden;
+                pointer-events: auto;
+                position: relative; display: inline-flex; align-items: center; gap: 6px;
+                height: 18px; padding: 0 8px; border-radius: 999px;
+                background: rgba(168, 199, 250, 0.06); border: 1px solid rgba(168, 199, 250, 0.14);
+                color: #9aa0a6; cursor: pointer; transition: background 0.2s, border-color 0.2s, color 0.2s;
+                white-space: nowrap; box-sizing: border-box; line-height: 1;
             }
-            @media (prefers-color-scheme: light) {
-                .usage-pill { background: rgba(11, 87, 208, 0.04); border-color: rgba(11, 87, 208, 0.16); color: #444746; }
-            }
-            .usage-pill:hover { background: rgba(168, 199, 250, 0.14); border-color: rgba(168, 199, 250, 0.38); color: #e3e3e3; }
-            @media (prefers-color-scheme: light) { .usage-pill:hover { color: #1f1f1f; } }
-            .usage-pill.level-warn { background: rgba(251, 188, 4, 0.11); border-color: rgba(252, 201, 52, 0.45); color: #fde293; }
-            @media (prefers-color-scheme: light) {
-                .usage-pill.level-warn { background: rgba(251, 188, 4, 0.12); border-color: rgba(227, 116, 0, 0.45); color: #b06000; }
-            }
+            .usage-pill:hover { background: rgba(168, 199, 250, 0.15); border-color: rgba(168, 199, 250, 0.36); color: #e3e3e3; }
+            .usage-pill.level-warn { background: rgba(251, 188, 4, 0.1); border-color: rgba(252, 201, 52, 0.42); color: #fde293; }
             .usage-pill.level-danger {
-                background: rgba(234, 67, 53, 0.15); border-color: rgba(242, 139, 130, 0.7); color: #f28b82;
+                background: rgba(234, 67, 53, 0.13); border-color: rgba(242, 139, 130, 0.65); color: #f28b82;
                 animation: softPulse 2s infinite ease-in-out;
             }
-            @media (prefers-color-scheme: light) {
-                .usage-pill.level-danger { background: rgba(234, 67, 53, 0.12); border-color: rgba(197, 34, 31, 0.65); color: #c5221f; }
+            .usage-pill.theme-light {
+                background: rgba(11, 87, 208, 0.04); border-color: rgba(11, 87, 208, 0.14); color: #5f6368;
             }
+            .usage-pill.theme-light:hover { background: rgba(11, 87, 208, 0.09); border-color: rgba(11, 87, 208, 0.3); color: #1f1f1f; }
+            .usage-pill.theme-light.level-warn { background: rgba(251, 188, 4, 0.1); border-color: rgba(227, 116, 0, 0.42); color: #b06000; }
+            .usage-pill.theme-light.level-danger { background: rgba(234, 67, 53, 0.1); border-color: rgba(197, 34, 31, 0.6); color: #c5221f; }
             @keyframes softPulse {
                 0%, 100% { box-shadow: 0 0 0 0 rgba(242, 139, 130, 0); }
-                50% { box-shadow: 0 0 8px 1px rgba(242, 139, 130, 0.35); }
+                50% { box-shadow: 0 0 8px 1px rgba(242, 139, 130, 0.32); }
             }
             .sync-dot { display: none; width: 6px; height: 6px; border-radius: 50%; background: #a8c7fa; flex-shrink: 0; }
+            .usage-pill.theme-light .sync-dot { background: #0b57d0; }
             .sync-dot.loading { display: inline-block; animation: blink 0.8s infinite ease-in-out; }
             @keyframes blink {
                 0%, 100% { opacity: 0.25; transform: scale(0.8); }
                 50% { opacity: 1; transform: scale(1.15); }
             }
             .metric-group { display: inline-flex; align-items: baseline; gap: 3px; }
-            .metric-label { opacity: 0.65; font-size: 10.5px; }
+            .metric-label { opacity: 0.72; font-size: 10.5px; }
             .metric-val { font-weight: 600; font-variant-numeric: tabular-nums; color: #e3e3e3; transition: color 0.2s; }
-            @media (prefers-color-scheme: light) { .metric-val { color: #1f1f1f; } }
+            .usage-pill.theme-light .metric-val { color: #1f1f1f; }
             .metric-val.level-warn { color: #fcc934; }
             .metric-val.level-danger { color: #ff6b6b; font-weight: 700; }
-            @media (prefers-color-scheme: light) {
-                .metric-val.level-warn { color: #c26401; }
-                .metric-val.level-danger { color: #c5221f; }
-            }
+            .usage-pill.theme-light .metric-val.level-warn { color: #c26401; }
+            .usage-pill.theme-light .metric-val.level-danger { color: #c5221f; }
             .countdown-inline { opacity: 0.85; font-size: 10.5px; font-variant-numeric: tabular-nums; margin-left: 1px; }
-            .sep { opacity: 0.3; font-size: 10px; margin: 0 1px; }
-            .bottom-progress {
-                position: absolute; left: 0; bottom: 0; height: 2px; background: #6dd58c;
-                opacity: 0.75; transition: width 0.3s, background 0.25s; pointer-events: none;
-            }
-            .bottom-progress.level-warn { background: #fcc934; opacity: 0.9; }
-            .bottom-progress.level-danger { background: #ff5252; opacity: 1; }
+            .sep { opacity: 0.35; font-size: 10px; }
         `
     });
 
-    const syncDot = el('span', { class: 'sync-dot loading' });
+    const syncDot = el('span', { class: 'sync-dot' });
     const curValText = el('span', { class: 'metric-val', text: '--%' });
     const curCountdownText = el('span', { class: 'countdown-inline', text: '' });
     const weekValText = el('span', { class: 'metric-val', text: '--%' });
-    const bottomProgress = el('div', { class: 'bottom-progress', style: { width: '0%' } });
+    const weekCountdownText = el('span', { class: 'countdown-inline', text: '' });
 
     const pill = el('div', {
         class: 'usage-pill',
-        title: '左键：展开面板 | Alt+左键：刷新当前号 | Ctrl/Cmd+Alt+左键：全量同步所有账号'
+        role: 'button',
+        tabindex: '0',
+        title: '左键：展开面板 | Alt+左键：静默刷新当前号 | Ctrl/Cmd+Alt+左键：静默同步已登记账号'
     }, [
         syncDot,
-        el('div', { class: 'metric-group' }, [el('span', { class: 'metric-label', text: '5h' }), curValText, curCountdownText]),
+        el('div', { class: 'metric-group' }, [el('span', { class: 'metric-label', text: '5h配额' }), curValText, curCountdownText]),
         el('span', { class: 'sep', text: '·' }),
-        el('div', { class: 'metric-group' }, [el('span', { class: 'metric-label', text: '周' }), weekValText]),
-        bottomProgress
+        el('div', { class: 'metric-group' }, [el('span', { class: 'metric-label', text: '周配额' }), weekValText, weekCountdownText])
     ]);
 
     pillShadow.append(pillStyle, pill);
 
     // -------------------------------------------------------------------------
-    // 宿主 2：顶层弹窗宿主
+    // 宿主 1B：环绕整个输入框的 SVG 进度环
+    // -------------------------------------------------------------------------
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    function svgEl(tag, attrs = {}) {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        return node;
+    }
+
+    const ringHost = el('div', {
+        id: 'gemini-usage-ring-host',
+        style: {
+            position: 'absolute',
+            left: '0px',
+            top: '0px',
+            width: '0px',
+            height: '0px',
+            pointerEvents: 'none',
+            zIndex: '2',
+            overflow: 'visible'
+        }
+    });
+    const ringShadow = ringHost.attachShadow({ mode: 'open' });
+
+    const ringStyle = el('style', {
+        text: `
+            :host { display: block; width: 100%; height: 100%; pointer-events: none; }
+            .ring-wrap {
+                --ring-track: rgba(168, 199, 250, 0.14);
+                --ring-c1: #a8c7fa;
+                --ring-c2: #6dd58c;
+                --ring-glow: rgba(109, 213, 140, 0.25);
+                width: 100%; height: 100%; pointer-events: none;
+            }
+            .ring-wrap.theme-light {
+                --ring-track: rgba(11, 87, 208, 0.1);
+                --ring-c1: #1a73e8;
+                --ring-c2: #188038;
+                --ring-glow: rgba(24, 128, 56, 0.2);
+            }
+            .ring-wrap.level-warn {
+                --ring-c1: #fde293;
+                --ring-c2: #fbbc04;
+                --ring-glow: rgba(251, 188, 4, 0.35);
+            }
+            .ring-wrap.theme-light.level-warn {
+                --ring-c1: #f9ab00;
+                --ring-c2: #e37400;
+                --ring-glow: rgba(227, 116, 0, 0.28);
+            }
+            .ring-wrap.level-danger {
+                --ring-c1: #f28b82;
+                --ring-c2: #ea4335;
+                --ring-glow: rgba(234, 67, 53, 0.45);
+            }
+            .ring-wrap.theme-light.level-danger {
+                --ring-c1: #ea4335;
+                --ring-c2: #c5221f;
+                --ring-glow: rgba(197, 34, 31, 0.35);
+            }
+            .ring-svg { display: block; overflow: visible; }
+            .ring-track {
+                fill: none;
+                stroke: var(--ring-track);
+                stroke-width: 1.5;
+                transition: stroke 0.25s ease;
+            }
+            .ring-progress {
+                fill: none;
+                stroke: url(#gemini-hud-ring-grad);
+                stroke-width: 2.25;
+                stroke-linecap: round;
+                transition: stroke-dashoffset 0.35s ease, opacity 0.25s ease, filter 0.25s ease;
+                filter: drop-shadow(0 0 3px var(--ring-glow));
+            }
+            .ring-wrap.level-danger .ring-progress {
+                animation: ringPulse 2s infinite ease-in-out;
+            }
+            @keyframes ringPulse {
+                0%, 100% { filter: drop-shadow(0 0 2px var(--ring-glow)); }
+                50% { filter: drop-shadow(0 0 7px var(--ring-glow)); }
+            }
+        `
+    });
+
+    const ringGrad = svgEl('linearGradient', { id: 'gemini-hud-ring-grad', x1: '0%', y1: '0%', x2: '100%', y2: '100%' });
+    const ringStop1 = svgEl('stop', { offset: '0%', 'stop-color': 'var(--ring-c1)' });
+    const ringStop2 = svgEl('stop', { offset: '100%', 'stop-color': 'var(--ring-c2)' });
+    ringGrad.append(ringStop1, ringStop2);
+    const ringDefs = svgEl('defs');
+    ringDefs.appendChild(ringGrad);
+
+    const ringTrack = svgEl('path', { class: 'ring-track' });
+    const ringProgress = svgEl('path', {
+        class: 'ring-progress',
+        pathLength: '100',
+        'stroke-dasharray': '100',
+        'stroke-dashoffset': '100',
+        opacity: '0'
+    });
+    const ringSvg = svgEl('svg', { class: 'ring-svg', 'aria-hidden': 'true' });
+    ringSvg.append(ringDefs, ringTrack, ringProgress);
+
+    const ringWrap = el('div', { class: 'ring-wrap' }, [ringSvg]);
+    ringShadow.append(ringStyle, ringWrap);
+
+    let lastRingPct = null;
+    let lastRingLevel = 'normal';
+
+    function updateRingVisual(pct, level) {
+        lastRingPct = pct;
+        lastRingLevel = level || 'normal';
+        ringWrap.className = `ring-wrap level-${lastRingLevel}${isLightTheme ? ' theme-light' : ''}`;
+        if (pct === null || pct === undefined || isNaN(pct) || pct <= 0) {
+            ringProgress.setAttribute('stroke-dashoffset', '100');
+            ringProgress.setAttribute('opacity', '0');
+        } else {
+            const clamped = Math.max(0, Math.min(100, pct));
+            ringProgress.setAttribute('stroke-dashoffset', String(100 - clamped));
+            ringProgress.setAttribute('opacity', '1');
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 宿主 2：顶层弹窗宿主（跟随明/暗色主题）
     // -------------------------------------------------------------------------
     const popoverHost = el('div', {
         id: 'gemini-usage-popover-portal',
         style: { position: 'fixed', left: '0px', top: '0px', width: '0px', height: '0px', overflow: 'visible', zIndex: '2147483647', pointerEvents: 'none' }
     });
-    document.body.appendChild(popoverHost);
+    if (document.body) document.body.appendChild(popoverHost);
     const popoverShadow = popoverHost.attachShadow({ mode: 'open' });
 
     const popoverStyle = el('style', {
         text: `
             :host { font-family: 'Google Sans', Roboto, -apple-system, BlinkMacSystemFont, sans-serif; font-size: 12px; user-select: none; }
             .popover {
-                position: fixed; z-index: 2147483647; width: 348px; background: #1e1f20; color: #e3e3e3;
-                border: 1px solid #444746; border-radius: 14px; box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+                --bg: #1e1f20; --bg-card: #282a2c; --bg-sub: #232426; --bg-hover: #2c2e30;
+                --text: #e3e3e3; --text-muted: #9aa0a6; --text-sub: #c4c7c5;
+                --border: #444746; --divider: #333537; --bar-track: #3c4043;
+                --accent: #a8c7fa; --accent-bg: rgba(168, 199, 250, 0.1); --accent-border: rgba(168, 199, 250, 0.35);
+                --badge-bg: #a8c7fa; --badge-text: #062e6f;
+                --ok: #6dd58c; --warn: #fcc934; --danger: #ff6b6b; --danger-line: #ff5252;
+                --shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+
+                position: fixed; z-index: 2147483647; width: 352px; max-height: calc(100vh - 24px); overflow-y: auto;
+                background: var(--bg); color: var(--text);
+                border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
                 padding: 13px; display: none; flex-direction: column; gap: 9px; pointer-events: auto; box-sizing: border-box;
+            }
+            .popover.theme-light {
+                --bg: #ffffff; --bg-card: #f0f4f9; --bg-sub: #f8f9fa; --bg-hover: #edf2fa;
+                --text: #1f1f1f; --text-muted: #5f6368; --text-sub: #444746;
+                --border: #dadce0; --divider: #e3e3e3; --bar-track: #dde3ea;
+                --accent: #0b57d0; --accent-bg: rgba(11, 87, 208, 0.08); --accent-border: rgba(11, 87, 208, 0.32);
+                --badge-bg: #d3e3fd; --badge-text: #041e49;
+                --ok: #137333; --warn: #b06000; --danger: #c5221f; --danger-line: #d93025;
+                --shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
             }
             .popover.open { display: flex; animation: popFadeIn 0.15s cubic-bezier(0.2, 0, 0, 1); }
             @keyframes popFadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
-            .pop-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #333537; padding-bottom: 8px; }
+            .pop-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--divider); padding-bottom: 8px; }
             .pop-title { display: flex; align-items: center; gap: 5px; font-weight: 600; font-size: 12.5px; overflow: hidden; }
-            .badge { background: #a8c7fa; color: #062e6f; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 5px; flex-shrink: 0; }
+            .badge { background: var(--badge-bg); color: var(--badge-text); font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 5px; flex-shrink: 0; }
             .acc-tag {
-                background: #333537; color: #c4c7c5; font-size: 10px; font-weight: 500; padding: 1px 5px;
+                background: var(--divider); color: var(--text-sub); font-size: 10px; font-weight: 500; padding: 1px 5px;
                 border-radius: 5px; max-width: 125px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
             }
             .header-actions { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
             .refresh-btn, .mini-btn, .sync-all-btn {
-                background: #282a2c; color: #e3e3e3; border: 1px solid #444746; border-radius: 6px;
+                background: var(--bg-card); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
                 padding: 2px 7px; font-size: 11px; cursor: pointer; transition: all 0.15s;
             }
-            .refresh-btn:hover, .mini-btn:hover { background: #37393b; }
-            .mini-btn { padding: 1px 6px; font-size: 10px; color: #9aa0a6; }
+            .refresh-btn:hover, .mini-btn:hover { background: var(--bg-hover); }
+            .mini-btn { padding: 1px 6px; font-size: 10px; color: var(--text-muted); }
             .sync-all-btn {
-                padding: 1px 7px; font-size: 10px; color: #a8c7fa;
-                background: rgba(168, 199, 250, 0.1); border-color: rgba(168, 199, 250, 0.35); font-weight: 500;
+                padding: 1px 7px; font-size: 10px; color: var(--accent);
+                background: var(--accent-bg); border-color: var(--accent-border); font-weight: 500;
             }
-            .sync-all-btn:hover { background: rgba(168, 199, 250, 0.2); border-color: rgba(168, 199, 250, 0.55); }
-            .sync-all-btn.busy { opacity: 0.65; pointer-events: none; }
-            .pop-link { color: #a8c7fa; text-decoration: none; font-size: 11px; }
+            .sync-all-btn:hover { opacity: 0.88; }
+            .sync-all-btn.busy, .refresh-btn.busy { opacity: 0.6; pointer-events: none; }
+            .pop-link { color: var(--accent); text-decoration: none; font-size: 11px; }
             .pop-link:hover { text-decoration: underline; }
             .quota-box {
-                background: #282a2c; border-radius: 8px; padding: 8px 11px; display: flex;
-                flex-direction: column; gap: 5px; border-left: 3px solid #6dd58c; transition: border-color 0.25s;
+                background: var(--bg-card); border-radius: 8px; padding: 8px 11px; display: flex;
+                flex-direction: column; gap: 5px; border-left: 3px solid var(--ok); transition: border-color 0.25s;
             }
-            .quota-box.level-warn { border-left-color: #fcc934; }
-            .quota-box.level-danger { border-left-color: #ff5252; background: rgba(234, 67, 53, 0.08); }
+            .quota-box.level-warn { border-left-color: var(--warn); }
+            .quota-box.level-danger { border-left-color: var(--danger-line); background: rgba(234, 67, 53, 0.08); }
             .quota-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
-            .quota-pct { font-weight: 600; color: #6dd58c; }
-            .quota-pct.level-warn { color: #fcc934; }
-            .quota-pct.level-danger { color: #ff6b6b; }
-            .bar-track { height: 5px; background: #3c4043; border-radius: 3px; overflow: hidden; }
-            .bar-fill { height: 100%; background: linear-gradient(90deg, #a8c7fa, #6dd58c); transition: width 0.3s, background 0.25s; }
+            .quota-pct { font-weight: 600; color: var(--ok); }
+            .quota-pct.level-warn { color: var(--warn); }
+            .quota-pct.level-danger { color: var(--danger); }
+            .bar-track { height: 5px; background: var(--bar-track); border-radius: 3px; overflow: hidden; }
+            .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width 0.3s, background 0.25s; }
             .bar-fill.level-warn { background: linear-gradient(90deg, #fde293, #fbbc04); }
             .bar-fill.level-danger { background: linear-gradient(90deg, #f28b82, #ea4335); }
-            .quota-reset { font-size: 11px; color: #c4c7c5; font-variant-numeric: tabular-nums; }
+            .quota-reset { font-size: 11px; color: var(--text-sub); font-variant-numeric: tabular-nums; }
             .multi-acc-section {
-                background: #232426; border: 1px solid #333537; border-radius: 8px;
+                background: var(--bg-sub); border: 1px solid var(--divider); border-radius: 8px;
                 padding: 7px 9px; display: flex; flex-direction: column; gap: 5px;
             }
             .multi-acc-header {
                 display: flex; justify-content: space-between; align-items: center;
-                font-size: 11px; color: #9aa0a6; padding-bottom: 4px; border-bottom: 1px dashed #333537;
+                font-size: 11px; color: var(--text-muted); padding-bottom: 4px; border-bottom: 1px dashed var(--divider);
             }
             .multi-acc-actions { display: flex; align-items: center; gap: 5px; }
             .multi-acc-list { display: flex; flex-direction: column; gap: 4px; max-height: 132px; overflow-y: auto; }
             .multi-acc-list::-webkit-scrollbar { width: 4px; }
-            .multi-acc-list::-webkit-scrollbar-thumb { background: #444746; border-radius: 2px; }
+            .multi-acc-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
             .acc-row {
                 display: flex; justify-content: space-between; align-items: center; padding: 4px 6px;
-                border-radius: 6px; background: #1e1f20; border: 1px solid transparent; cursor: pointer;
+                border-radius: 6px; background: var(--bg); border: 1px solid transparent; cursor: pointer;
                 transition: background 0.15s, border-color 0.15s; font-size: 11px; font-variant-numeric: tabular-nums;
             }
-            .acc-row:hover { background: #2c2e30; border-color: #444746; }
-            .acc-row.current { background: rgba(168, 199, 250, 0.08); border-color: rgba(168, 199, 250, 0.3); }
+            .acc-row:hover { background: var(--bg-hover); border-color: var(--border); }
+            .acc-row.current { background: var(--accent-bg); border-color: var(--accent-border); }
             .acc-row-left { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; }
-            .acc-dot { width: 6px; height: 6px; border-radius: 50%; background: #5e5e5e; flex-shrink: 0; }
-            .acc-row.current .acc-dot { background: #6dd58c; box-shadow: 0 0 5px rgba(109, 213, 140, 0.7); }
-            .acc-name { color: #e3e3e3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 126px; }
+            .acc-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
+            .acc-row.current .acc-dot { background: var(--ok); box-shadow: 0 0 5px rgba(109, 213, 140, 0.7); }
+            .acc-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 126px; }
             .acc-row-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
             .acc-metric { display: inline-flex; align-items: baseline; gap: 2px; }
-            .acc-k { color: #8e918f; font-size: 10px; }
-            .acc-v { font-weight: 600; color: #6dd58c; }
-            .acc-v.level-warn { color: #fcc934; }
-            .acc-v.level-danger { color: #ff6b6b; }
-            .acc-cd { color: #9aa0a6; font-size: 10px; margin-left: 1px; }
-            .settings-box { background: #232426; border-radius: 8px; padding: 6px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: #c4c7c5; }
+            .acc-k { color: var(--text-muted); font-size: 10px; }
+            .acc-v { font-weight: 600; color: var(--ok); }
+            .acc-v.level-warn { color: var(--warn); }
+            .acc-v.level-danger { color: var(--danger); }
+            .acc-cd { color: var(--text-muted); font-size: 10px; margin-left: 1px; }
+            .settings-box { background: var(--bg-sub); border: 1px solid var(--divider); border-radius: 8px; padding: 6px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--text-sub); }
             .settings-row { display: flex; justify-content: space-between; align-items: center; }
-            .num-input { width: 42px; background: #1e1f20; color: #e3e3e3; border: 1px solid #5e5e5e; border-radius: 4px; padding: 2px 4px; font-size: 11px; text-align: center; }
+            .num-input { width: 42px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 2px 4px; font-size: 11px; text-align: center; }
             .pop-footer {
                 display: flex; justify-content: space-between; align-items: center; gap: 8px;
-                border-top: 1px solid #333537; padding-top: 7px; font-size: 11px; color: #9aa0a6;
+                border-top: 1px solid var(--divider); padding-top: 7px; font-size: 11px; color: var(--text-muted);
             }
             .pop-status {
                 flex: 1; min-width: 0; white-space: nowrap; overflow: hidden;
                 text-overflow: ellipsis; font-variant-numeric: tabular-nums;
             }
             .ctrl-row { display: flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap; }
-            select, input[type="checkbox"] { background: #282a2c; color: #e3e3e3; border: 1px solid #5e5e5e; border-radius: 4px; font-size: 11px; padding: 2px 4px; cursor: pointer; }
+            select, input[type="checkbox"] { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font-size: 11px; padding: 2px 4px; cursor: pointer; }
         `
     });
 
@@ -885,7 +989,7 @@
         const box = el('div', { class: 'quota-box' });
         const pct = el('span', { class: 'quota-pct', text: '已使用 --%' });
         const bar = el('div', { class: 'bar-fill', style: { width: '0%' } });
-        const reset = el('div', { class: 'quota-reset', text: '正在计算倒计时...' });
+        const reset = el('div', { class: 'quota-reset', text: '点击「↻ 当前」或打开原生用量页同步' });
         box.append(
             el('div', { class: 'quota-row' }, [el('strong', { text: titleText }), pct]),
             el('div', { class: 'bar-track' }, [bar]),
@@ -894,27 +998,43 @@
         return { box, pct, bar, reset };
     }
 
-    const planBadge = el('span', { class: 'badge', text: 'PRO' });
+    const planBadge = el('span', { class: 'badge', text: '--' });
     const accountBadge = el('span', { class: 'acc-tag', title: currentCtx.email || currentCtx.accountId, text: currentCtx.displayLabel });
     const popRefreshBtn = el('button', {
+        type: 'button',
         class: 'refresh-btn',
-        title: '左键：刷新当前账号 | Shift + 左键：强制后台标签页刷新',
+        title: '静默刷新当前账号配额（若签名失效自动通过官方页校准）',
         text: '↻ 当前',
-        onClick: (e) => triggerUsageSync(!!e.shiftKey)
+        onClick: (e) => {
+            e.stopPropagation();
+            triggerUsageSync({ manual: true });
+        }
     });
-    const openUsageLink = el('a', { class: 'pop-link', href: currentCtx.usageUrl, target: '_blank', text: '原生页 ↗' });
+    const openUsageLink = el('a', {
+        class: 'pop-link',
+        href: currentCtx.usageUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: '原生页 ↗',
+        onClick: () => clearLocalSyncIntent(currentCtx.slotIndex)
+    });
 
     const curCard = createQuotaCard('当前用量 (5h 周期)');
     const weekCard = createQuotaCard('每周限额');
 
-    const multiAccTitleSpan = el('span', { text: '多账号配额总览 (1)' });
-    const syncAllAccountsBtn = el('button', {
+    const multiAccTitleSpan = el('span', { text: '已登记账号总览 (1)' });
+    const syncRegisteredBtn = el('button', {
+        type: 'button',
         class: 'sync-all-btn',
-        title: '无需切换页面，并发探测并同步所有已登录 Google 账号 (u0~u4) 的最新配额',
-        text: '↻ 全量同步',
-        onClick: (e) => { e.stopPropagation(); triggerAllAccountsSync(); }
+        title: '静默同步所有已访问登记过的账号配额，绝不盲扫未登录槽位',
+        text: '↻ 同步已登记',
+        onClick: (e) => {
+            e.stopPropagation();
+            triggerRegisteredAccountsSync();
+        }
     });
     const clearOtherAccBtn = el('button', {
+        type: 'button',
         class: 'mini-btn',
         title: '仅保留当前账号，清理其他历史账号缓存记录',
         text: '清理其他',
@@ -927,22 +1047,26 @@
     });
     const multiAccListEl = el('div', { class: 'multi-acc-list' });
     const multiAccSection = el('div', { class: 'multi-acc-section' }, [
-        el('div', { class: 'multi-acc-header' }, [multiAccTitleSpan, el('div', { class: 'multi-acc-actions' }, [syncAllAccountsBtn, clearOtherAccBtn])]),
+        el('div', { class: 'multi-acc-header' }, [multiAccTitleSpan, el('div', { class: 'multi-acc-actions' }, [syncRegisteredBtn, clearOtherAccBtn])]),
         multiAccListEl
     ]);
 
     const warnInput = el('input', {
-        type: 'number', class: 'num-input', min: '10', max: '95', value: String(config.warnThreshold),
+        type: 'number', class: 'num-input', min: '5', max: '94', value: String(config.warnThreshold),
         onChange: (e) => {
-            config.warnThreshold = Math.max(5, Math.min(95, parseInt(e.target.value, 10) || 70));
+            const val = Math.max(5, Math.min(94, parseInt(e.target.value, 10) || 70));
+            config.warnThreshold = Math.min(val, config.dangerThreshold - 1);
+            e.target.value = String(config.warnThreshold);
             saveConfig();
             if (lastMetricsData) renderMetricsToUI(lastMetricsData);
         }
     });
     const dangerInput = el('input', {
-        type: 'number', class: 'num-input', min: '20', max: '99', value: String(config.dangerThreshold),
+        type: 'number', class: 'num-input', min: '10', max: '99', value: String(config.dangerThreshold),
         onChange: (e) => {
-            config.dangerThreshold = Math.max(10, Math.min(99, parseInt(e.target.value, 10) || 90));
+            const val = Math.max(10, Math.min(99, parseInt(e.target.value, 10) || 90));
+            config.dangerThreshold = Math.max(val, config.warnThreshold + 1);
+            e.target.value = String(config.dangerThreshold);
             saveConfig();
             if (lastMetricsData) renderMetricsToUI(lastMetricsData);
         }
@@ -952,8 +1076,8 @@
         el('div', { class: 'settings-row' }, [
             el('span', { text: '动态变色阈值 (%)' }),
             el('div', { class: 'ctrl-row' }, [
-                el('span', { style: { color: '#fcc934' }, text: '预警≥' }), warnInput,
-                el('span', { style: { color: '#ff6b6b' }, text: '高危≥' }), dangerInput
+                el('span', { style: { color: '#d9822b' }, text: '预警≥' }), warnInput,
+                el('span', { style: { color: '#e04f4f' }, text: '高危≥' }), dangerInput
             ])
         ])
     ]);
@@ -966,17 +1090,17 @@
     }
 
     const intervalSelect = el('select', {
-        title: '定时刷新频率',
+        title: '定时同步频率（默认关闭以减少后台请求）',
         onChange: (e) => {
             config.intervalSec = parseInt(e.target.value, 10);
             saveConfig();
             setupAutoRefresh();
         }
     }, [
-        el('option', { value: '0', text: '定时刷新: 关' }),
-        el('option', { value: '60', text: '定时刷新: 1m' }),
-        el('option', { value: '300', text: '定时刷新: 5m' }),
-        el('option', { value: '900', text: '定时刷新: 15m' })
+        el('option', { value: '0', text: '定时: 关' }),
+        el('option', { value: '300', text: '定时: 5m' }),
+        el('option', { value: '900', text: '定时: 15m' }),
+        el('option', { value: '1800', text: '定时: 30m' })
     ]);
     intervalSelect.value = String(config.intervalSec);
 
@@ -1006,9 +1130,34 @@
 
     popoverShadow.append(popoverStyle, popover);
 
+    let isLightTheme = false;
+    function syncThemeClasses() {
+        const nextLight = detectLightTheme();
+        if (nextLight === isLightTheme && pill.classList.contains('theme-light') === nextLight) return;
+        isLightTheme = nextLight;
+        pill.classList.toggle('theme-light', isLightTheme);
+        popover.classList.toggle('theme-light', isLightTheme);
+        ringWrap.classList.toggle('theme-light', isLightTheme);
+    }
+    syncThemeClasses();
+
+    if (window.matchMedia) {
+        try {
+            window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', syncThemeClasses);
+        } catch (_) {}
+    }
+    const themeAttrObserver = new MutationObserver(() => syncThemeClasses());
+    if (document.documentElement) {
+        themeAttrObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+    }
+    if (document.body) {
+        themeAttrObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+    }
+
     function updatePopoverPosition() {
         const rect = pill.getBoundingClientRect();
-        popover.style.left = `${Math.max(12, Math.min(window.innerWidth - 360, rect.left))}px`;
+        const centeredLeft = rect.left + rect.width / 2 - 176;
+        popover.style.left = `${Math.max(12, Math.min(window.innerWidth - 364, centeredLeft))}px`;
         if (rect.top > 340) {
             popover.style.bottom = `${window.innerHeight - rect.top + 10}px`;
             popover.style.top = 'auto';
@@ -1018,10 +1167,16 @@
         }
     }
 
-    pill.addEventListener('click', (e) => {
+    pill.addEventListener('mousedown', (e) => {
         e.stopPropagation();
-        if (e.altKey && (e.ctrlKey || e.metaKey)) return triggerAllAccountsSync();
-        if (e.altKey) return triggerUsageSync(!!e.shiftKey);
+    });
+
+    pill.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        syncThemeClasses();
+        if (e.altKey && (e.ctrlKey || e.metaKey)) return triggerRegisteredAccountsSync();
+        if (e.altKey) return triggerUsageSync({ manual: true });
         if (popover.classList.toggle('open')) {
             renderMultiAccountList();
             updatePopoverPosition();
@@ -1029,7 +1184,16 @@
         }
     });
 
+    pill.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            pill.click();
+        }
+    });
+
     window.addEventListener('resize', () => {
+        updateRingGeometry();
         if (popover.classList.contains('open')) updatePopoverPosition();
     });
 
@@ -1039,8 +1203,14 @@
         if (!path.includes(pillHost) && !path.includes(popoverHost)) popover.classList.remove('open');
     });
 
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && popover.classList.contains('open')) {
+            popover.classList.remove('open');
+        }
+    });
+
     // =========================================================================
-    // 4. 多账号同屏列表渲染与自适应省电倒计时
+    // 5. 多账号总览渲染与本地自适应倒计时
     // =========================================================================
     let lastMetricsData = null;
     let lastAutoResetSyncAt = 0;
@@ -1058,12 +1228,12 @@
             return (a.slotIndex ?? 99) - (b.slotIndex ?? 99);
         });
 
-        multiAccTitleSpan.textContent = `多账号配额总览 (${entries.length})`;
+        multiAccTitleSpan.textContent = `已登记账号总览 (${entries.length})`;
         multiAccListEl.replaceChildren();
 
         if (entries.length === 0) {
             multiAccListEl.appendChild(
-                el('div', { style: { color: '#8e918f', fontSize: '11px', padding: '2px 4px' }, text: '点击右上角「↻ 全量同步」自动探测所有账号' })
+                el('div', { style: { color: 'var(--text-muted)', fontSize: '11px', padding: '2px 4px' }, text: '打开其他已登录的 Gemini 账号页即自动登记' })
             );
             return;
         }
@@ -1075,7 +1245,9 @@
             const cLevel = getSeverityLevel(cPct);
             const wLevel = getSeverityLevel(wPct);
             const cResetAt = item.current ? item.current.resetAt : null;
+            const wResetAt = item.weekly ? item.weekly.resetAt : null;
             const cdStr = formatUltraCompactCountdown(cResetAt);
+            const wCdStr = formatUltraCompactCountdown(wResetAt);
 
             let syncInfo = '尚未同步';
             if (item.timestamp) {
@@ -1088,16 +1260,22 @@
                         : (diffSec < 3600 ? `${Math.floor(diffSec / 60)}分钟前` : `${Math.floor(diffSec / 3600)}小时前`));
                 syncInfo = `更新于 ${timeStr} (${ageStr})`;
             }
+            const weekTip = wCdStr ? ` | 周重置: ${wCdStr}` : '';
+            const hasValidSlot = Number.isInteger(item.slotIndex);
 
             multiAccListEl.appendChild(el('div', {
                 class: `acc-row${isCur ? ' current' : ''}`,
                 title: isCur
-                    ? `${item.email || item.accountId} | ${syncInfo}\n(当前账号，点击立即刷新)`
-                    : `${item.email || item.accountId} | ${syncInfo}\n(左键打开对话页 | Alt+左键打开用量页)`,
+                    ? `${item.email || item.accountId} | ${syncInfo}${weekTip}\n(当前账号，点击立即静默刷新)`
+                    : `${item.email || item.accountId} | ${syncInfo}${weekTip}\n${hasValidSlot ? '(左键打开对话页 | Alt+左键打开官方用量页)' : '(该槽位已切换为其他账号，重新登录该账号后自动关联)'}`,
                 onClick: (e) => {
                     e.stopPropagation();
-                    if (isCur) triggerUsageSync(!!e.shiftKey);
-                    else window.open(e.altKey ? (item.usageUrl || '/usage') : (item.appUrl || '/app'), '_blank');
+                    if (isCur) {
+                        triggerUsageSync({ manual: true });
+                    } else if (hasValidSlot) {
+                        if (e.altKey) clearLocalSyncIntent(item.slotIndex);
+                        window.open(e.altKey ? (item.usageUrl || '/usage') : (item.appUrl || '/app'), '_blank', 'noopener');
+                    }
                 }
             }, [
                 el('div', { class: 'acc-row-left' }, [
@@ -1124,20 +1302,32 @@
         curValText.textContent = '--%';
         curValText.className = 'metric-val';
         curCountdownText.textContent = '';
+        curCountdownText.style.color = '';
         weekValText.textContent = '--%';
         weekValText.className = 'metric-val';
-        bottomProgress.style.width = '0%';
-        bottomProgress.className = 'bottom-progress';
-        pill.className = 'usage-pill';
+        weekCountdownText.textContent = '';
+        weekCountdownText.style.color = '';
+        updateRingVisual(null, 'normal');
+        pill.className = `usage-pill${isLightTheme ? ' theme-light' : ''}`;
+        planBadge.textContent = '--';
         accountBadge.textContent = currentCtx.displayLabel;
         accountBadge.title = currentCtx.email || currentCtx.accountId;
         openUsageLink.href = currentCtx.usageUrl;
-        setFooterStatus(`切换至 ${currentCtx.slotTag}，同步中...`);
+        setFooterStatus(`已切换至 ${currentCtx.slotTag}`);
         renderMultiAccountList();
     }
 
     function applyCardMetrics(card, valTextEl, pct, level) {
-        if (pct === null) return;
+        if (pct === null || pct === undefined || isNaN(pct)) {
+            valTextEl.textContent = '--%';
+            valTextEl.className = 'metric-val';
+            card.box.className = 'quota-box';
+            card.pct.textContent = '已使用 --%';
+            card.pct.className = 'quota-pct';
+            card.bar.style.width = '0%';
+            card.bar.className = 'bar-fill';
+            return;
+        }
         valTextEl.textContent = `${pct}%`;
         valTextEl.className = `metric-val level-${level}`;
         card.box.className = `quota-box level-${level}`;
@@ -1151,7 +1341,6 @@
         if (!data || !data.current || !data.weekly) return;
 
         refreshAccountContextIfNeeded();
-        upsertRegistryEntry(data);
         if (popover.classList.contains('open')) renderMultiAccountList();
         if (data.accountId && data.accountId !== currentCtx.accountId) return;
 
@@ -1169,22 +1358,22 @@
         const overallLevel = getSeverityLevel(Math.max(curPct ?? 0, weekPct ?? 0));
 
         if (!isSyncing && !isBatchSyncing) syncDot.classList.remove('loading');
-        pill.className = `usage-pill level-${overallLevel}`;
-        planBadge.textContent = data.badgeStr || 'PRO';
+        pill.className = `usage-pill level-${overallLevel}${isLightTheme ? ' theme-light' : ''}`;
+        planBadge.textContent = data.badgeStr || '--';
         accountBadge.textContent = currentCtx.displayLabel;
         accountBadge.title = currentCtx.email || currentCtx.accountId;
 
         if (curPct !== null) {
-            bottomProgress.style.width = `${Math.min(100, curPct)}%`;
-            bottomProgress.className = `bottom-progress level-${curLevel}`;
+            updateRingVisual(curPct, curLevel);
+        } else if (weekPct !== null) {
+            updateRingVisual(weekPct, weekLevel);
         }
         applyCardMetrics(curCard, curValText, curPct, curLevel);
         applyCardMetrics(weekCard, weekValText, weekPct, weekLevel);
 
         const timeStr = (data.timestamp ? new Date(data.timestamp) : new Date()).toTimeString().slice(0, 8);
         if (!isBatchSyncing) {
-            const isValidChannel = data.updatedStr && !/刚刚|just\s*now|updated/i.test(data.updatedStr);
-            setFooterStatus(`更新于 ${timeStr}`, isValidChannel ? data.updatedStr : 'DOM水合');
+            setFooterStatus(`更新于 ${timeStr}`, data.updatedStr || '官方页同步');
         }
         scheduleNextTick(true);
     }
@@ -1195,9 +1384,22 @@
         if (immediate) return runTickStep();
 
         const isPopOpen = popover.classList.contains('open');
+        const now = Date.now();
         const curResetAt = lastMetricsData.current && lastMetricsData.current.resetAt;
-        const remMs = curResetAt ? (curResetAt - Date.now()) : Infinity;
-        countdownTimerId = setTimeout(runTickStep, (isPopOpen || (remMs > 0 && remMs <= 3600000)) ? 1000 : 15000);
+        const weekResetAt = lastMetricsData.weekly && lastMetricsData.weekly.resetAt;
+        const curRemMs = curResetAt ? (curResetAt - now) : Infinity;
+        const weekRemMs = weekResetAt ? (weekResetAt - now) : Infinity;
+        const soonestRemMs = Math.min(curRemMs > 0 ? curRemMs : Infinity, weekRemMs > 0 ? weekRemMs : Infinity);
+        countdownTimerId = setTimeout(runTickStep, (isPopOpen || soonestRemMs <= 3600000) ? 1000 : 15000);
+    }
+
+    function updateInlineCountdown(node, resetAt) {
+        const raw = formatUltraCompactCountdown(resetAt);
+        const formatted = raw ? `(${raw})` : '';
+        if (node.textContent !== formatted) {
+            node.textContent = formatted;
+            node.style.color = raw === '已重置' ? '#34a853' : '';
+        }
     }
 
     function runTickStep() {
@@ -1206,15 +1408,12 @@
         const isPopOpen = popover.classList.contains('open');
 
         if (cur) {
-            const nextCompact = formatUltraCompactCountdown(cur.resetAt);
-            if (curCountdownText.textContent !== nextCompact) {
-                curCountdownText.textContent = nextCompact;
-                curCountdownText.style.color = nextCompact === '已重置' ? '#34a853' : '';
-            }
+            updateInlineCountdown(curCountdownText, cur.resetAt);
             if (isPopOpen) curCard.reset.textContent = formatDetailedCountdown(cur.resetAt, cur.rawClock);
         }
-        if (week && isPopOpen) {
-            weekCard.reset.textContent = formatDetailedCountdown(week.resetAt, week.rawClock);
+        if (week) {
+            updateInlineCountdown(weekCountdownText, week.resetAt);
+            if (isPopOpen) weekCard.reset.textContent = formatDetailedCountdown(week.resetAt, week.rawClock);
         }
         if (isPopOpen) {
             for (const node of multiAccListEl.querySelectorAll('.acc-cd[data-reset-at]')) {
@@ -1228,25 +1427,57 @@
         }
 
         const now = Date.now();
-        if (cur && cur.resetAt && now >= cur.resetAt && now - cur.resetAt < 20000 && now - lastAutoResetSyncAt > 90000) {
+        const curJustReset = cur && cur.resetAt && now >= cur.resetAt && now - cur.resetAt < 30000;
+        const weekJustReset = week && week.resetAt && now >= week.resetAt && now - week.resetAt < 30000;
+        if ((curJustReset || weekJustReset) && now - lastAutoResetSyncAt > 120000) {
             lastAutoResetSyncAt = now;
-            triggerUsageSync(false);
+            triggerUsageSync({ manual: false });
         }
         scheduleNextTick(false);
     }
 
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') scheduleNextTick(true);
-        else if (countdownTimerId) { clearTimeout(countdownTimerId); countdownTimerId = null; }
+        if (document.visibilityState === 'visible') {
+            syncThemeClasses();
+            scheduleNextTick(true);
+        } else if (countdownTimerId) {
+            clearTimeout(countdownTimerId);
+            countdownTimerId = null;
+        }
     });
 
     function loadCachedDataForCurrentAccount() {
         const parsed = readStore(currentCtx.storageKey);
         if (parsed && (!parsed.accountId || parsed.accountId === currentCtx.accountId)) {
             renderMetricsToUI(parsed);
-            return true;
+            return parsed;
         }
-        return false;
+        return null;
+    }
+
+    // -------------------------------------------------------------------------
+    // 跨标签实时接收官方 /usage 页发布的数据
+    // -------------------------------------------------------------------------
+    const pendingSyncResolvers = new Map();
+
+    let lastProcessedTimestamps = new Map();
+
+    function notifyIncomingUsagePayload(payload) {
+        if (!payload || !payload.accountId) return;
+
+        const waiter = pendingSyncResolvers.get(payload.accountId);
+        if (waiter && (payload.timestamp || Date.now()) >= waiter.startedAt - 500) {
+            pendingSyncResolvers.delete(payload.accountId);
+            waiter.resolve(payload);
+        }
+
+        const prevTs = lastProcessedTimestamps.get(payload.accountId) || 0;
+        if (payload.timestamp && payload.timestamp <= prevTs) return;
+        if (payload.timestamp) lastProcessedTimestamps.set(payload.accountId, payload.timestamp);
+
+        refreshAccountContextIfNeeded();
+        if (popover.classList.contains('open')) renderMultiAccountList();
+        if (payload.accountId === currentCtx.accountId) renderMetricsToUI(payload);
     }
 
     let gmAccListenerId = null;
@@ -1255,30 +1486,36 @@
         if (gmAccListenerId !== null && typeof GM_removeValueChangeListener === 'function') {
             try { GM_removeValueChangeListener(gmAccListenerId); } catch (_) {}
         }
-        gmAccListenerId = GM_addValueChangeListener(currentCtx.storageKey, (name, oldVal, newVal) => {
+        gmAccListenerId = GM_addValueChangeListener(currentCtx.storageKey, (name, oldVal, newVal, remote) => {
+            if (remote === false) return;
             if (name === currentCtx.storageKey && newVal) {
-                try {
-                    const parsed = JSON.parse(newVal);
-                    if (parsed.accountId === currentCtx.accountId) renderMetricsToUI(parsed);
-                } catch (_) {}
+                try { notifyIncomingUsagePayload(JSON.parse(newVal)); } catch (_) {}
             }
         });
     }
     bindAccountStorageListener();
 
     if (typeof GM_addValueChangeListener === 'function') {
-        GM_addValueChangeListener(REGISTRY_KEY, () => {
-            if (popover.classList.contains('open')) renderMultiAccountList();
+        GM_addValueChangeListener(REGISTRY_KEY, (name, oldVal, newVal, remote) => {
+            if (remote !== false && popover.classList.contains('open')) renderMultiAccountList();
+            if (!newVal || pendingSyncResolvers.size === 0) return;
+            try {
+                const reg = JSON.parse(newVal);
+                for (const [accId, waiter] of Array.from(pendingSyncResolvers.entries())) {
+                    const entry = reg && reg[accId];
+                    if (entry && entry.current && entry.weekly && (entry.timestamp || 0) >= waiter.startedAt - 500) {
+                        pendingSyncResolvers.delete(accId);
+                        waiter.resolve(entry);
+                    }
+                }
+            } catch (_) {}
         });
     }
 
     if (bc) {
         bc.addEventListener('message', (e) => {
             if (e.data && e.data.type === 'GEMINI_HUD_DATA' && e.data.payload) {
-                refreshAccountContextIfNeeded();
-                upsertRegistryEntry(e.data.payload);
-                if (popover.classList.contains('open')) renderMultiAccountList();
-                if (e.data.payload.accountId === currentCtx.accountId) renderMetricsToUI(e.data.payload);
+                notifyIncomingUsagePayload(e.data.payload);
             }
         });
     }
@@ -1287,10 +1524,7 @@
         refreshAccountContextIfNeeded();
         if (e.key === REGISTRY_KEY && popover.classList.contains('open')) renderMultiAccountList();
         if (e.key === currentCtx.storageKey && e.newValue) {
-            try {
-                const parsed = JSON.parse(e.newValue);
-                if (parsed.accountId === currentCtx.accountId) renderMetricsToUI(parsed);
-            } catch (_) {}
+            try { notifyIncomingUsagePayload(JSON.parse(e.newValue)); } catch (_) {}
         }
     });
 
@@ -1299,6 +1533,7 @@
         if (nextCtx.accountId !== currentCtx.accountId || nextCtx.usageUrl !== currentCtx.usageUrl) {
             const accountChanged = nextCtx.accountId !== currentCtx.accountId;
             currentCtx = nextCtx;
+            registerAccountVisited(currentCtx);
             openUsageLink.href = currentCtx.usageUrl;
             accountBadge.textContent = currentCtx.displayLabel;
             accountBadge.title = currentCtx.email || currentCtx.accountId;
@@ -1306,438 +1541,526 @@
             if (accountChanged) {
                 resetUIForAccountSwitch();
                 bindAccountStorageListener();
-                if (!loadCachedDataForCurrentAccount()) triggerUsageSync(false);
+                if (!loadCachedDataForCurrentAccount()) {
+                    triggerUsageSync({ manual: false });
+                }
             }
         }
     }
 
     // =========================================================================
-    // 5. 跨账号共享 RPC 协议重放 + 微透明 Iframe 水合器
+    // 6. 同源只读 GraphQL 静默同步 + 官方 /usage 页兜底自校准
     // =========================================================================
     let isSyncing = false;
     let isBatchSyncing = false;
-    let directIframeBlockedByCSP = false;
-    let activeFrame = null;
 
-    document.addEventListener('securitypolicyviolation', (e) => {
-        if (e.violatedDirective && e.violatedDirective.includes('frame') && e.blockedURI && e.blockedURI.includes('/usage')) {
-            directIframeBlockedByCSP = true;
-        }
-    });
-
-    window.addEventListener('message', (e) => {
-        if (e.origin !== window.location.origin || !e.data || e.data.type !== 'GEMINI_HUD_RPC_CAPTURE') return;
-        const { bl, rpcs, domMetrics } = e.data;
-        if (!Array.isArray(rpcs) || !domMetrics) return;
-
-        for (const item of rpcs) {
-            for (const entry of unwrapBatchExecutePayloads(item.response)) {
-                const coords = findCalibrationPaths(entry.data, domMetrics);
-                const fReqMatch = coords && item.body.match(/(?:^|&)f\.req=([^&]+)/);
-                if (fReqMatch) {
-                    writeStore(GLOBAL_RPC_PROFILE_KEY, {
-                        bl: bl || currentCtx.bl,
-                        rpcId: entry.rpcId,
-                        url: item.url,
-                        fReqEncoded: fReqMatch[1],
-                        coords,
-                        badgeStr: domMetrics.badgeStr || 'PRO'
-                    });
-                    return;
+    function extractGqlUsageAndAttrs(root) {
+        const result = { usageInfo: null, accountAttrs: null };
+        function walk(node, depth) {
+            if (!node || typeof node !== 'object' || depth > 8) return;
+            if (!result.usageInfo && node.getUsageInfo && Array.isArray(node.getUsageInfo.pools)) {
+                result.usageInfo = node.getUsageInfo;
+            }
+            if (!result.accountAttrs && node.accountAttributes && typeof node.accountAttributes === 'object') {
+                result.accountAttrs = node.accountAttributes;
+            }
+            if (result.usageInfo && result.accountAttrs) return;
+            if (Array.isArray(node)) {
+                for (const item of node) walk(item, depth + 1);
+            } else {
+                for (const val of Object.values(node)) {
+                    if (val && typeof val === 'object') walk(val, depth + 1);
                 }
             }
         }
-    });
+        walk(root, 0);
+        return result;
+    }
 
-    async function tryCalibratedRpcReplay(ctx) {
-        if (!ctx || !ctx.atToken) return null;
-        const profile = readStore(GLOBAL_RPC_PROFILE_KEY);
-        if (!profile || !profile.url || !profile.fReqEncoded || !profile.coords) return null;
-        if (ctx.bl && profile.bl && ctx.bl !== profile.bl) return null;
+    function mapSubscriptionTierToBadge(tier, accountAttrs, prevDomBadge = '') {
+        const raw = typeof tier === 'string' ? tier.trim().toUpperCase() : '';
+        const cleaned = raw.replace(/^SUBSCRIPTION_TIER_/, '').replace(/^TIER_/, '');
+
+        if (raw === 'TIER1' || cleaned === 'PRO') return 'PRO';
+        if (raw === 'TIER2' || cleaned === 'ULTRA') return 'ULTRA';
+        if (cleaned === 'HELIUM' || cleaned === 'PLUS') return 'PLUS';
+        if (cleaned === 'NEON') return 'NEON';
+        if (raw === 'TIER0' || cleaned === 'FREE' || cleaned === 'NONE' || cleaned === 'UNSUBSCRIBED') return 'FREE';
+        if (cleaned === 'ENTERPRISE' || cleaned === 'WORKSPACE' || cleaned === 'DASHER') return 'WORKSPACE';
+
+        if (prevDomBadge) return prevDomBadge;
+
+        if (cleaned && cleaned !== 'UNSPECIFIED' && cleaned !== 'UNKNOWN') {
+            return cleaned;
+        }
+        if (accountAttrs && typeof accountAttrs === 'object') {
+            if (accountAttrs.isTier2ConsumerAccount) return 'ULTRA';
+            if (accountAttrs.isTier1ConsumerAccount) return 'PRO';
+            if (accountAttrs.isTierNeonConsumerAccount) return 'NEON';
+            if (accountAttrs.isDasherAccount) return 'WORKSPACE';
+        }
+        return '--';
+    }
+
+    function parsePoolSection(pool) {
+        if (!pool || typeof pool !== 'object') {
+            return { pct: null, resetText: '重置时间：--', rawClock: '', resetAt: null };
+        }
+        let pct = null;
+        if (typeof pool.percentageUsed === 'number' && !isNaN(pool.percentageUsed)) {
+            const rawPct = pool.percentageUsed <= 1 ? pool.percentageUsed * 100 : pool.percentageUsed;
+            pct = Math.max(0, Math.min(100, Math.round(rawPct * 10) / 10));
+        }
+        const isoStr = pool.gxu && typeof pool.gxu.windowRefreshesAt === 'string' ? pool.gxu.windowRefreshesAt : '';
+        const parsedMs = isoStr ? Date.parse(isoStr) : NaN;
+        const resetAt = Number.isFinite(parsedMs) ? parsedMs : null;
+        const rawClock = formatEpochToRawClock(resetAt);
+        const resetText = rawClock ? `重置时间：${rawClock}` : '重置时间：--';
+        return { pct, resetText, rawClock, resetAt };
+    }
+
+    async function trySilentGraphqlSync(ctx) {
+        if (!ctx || !Number.isInteger(ctx.slotIndex)) return null;
+        const storedProfile = readStore(GQL_PROFILE_KEY, null, true);
+        const profile = (storedProfile && storedProfile.querySignature) ? storedProfile : DEFAULT_GQL_PROFILE;
 
         try {
-            const reqUrl = new URL(profile.url, window.location.origin);
-            reqUrl.pathname = reqUrl.pathname.replace(/^(\/u\/\d+)?\/_\/BardChatUi\//, `/u/${ctx.slotIndex}/_/BardChatUi/`);
-            reqUrl.searchParams.set('source-path', `/u/${ctx.slotIndex}/usage`);
-            reqUrl.searchParams.set('_reqid', String(Math.floor(100000 + Math.random() * 900000)));
-            if (reqUrl.searchParams.has('authuser')) reqUrl.searchParams.set('authuser', String(ctx.slotIndex));
+            const url = new URL(`${window.location.origin}/u/${ctx.slotIndex}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery`);
+            url.searchParams.set('query_signature', profile.querySignature);
+            if (profile.variables) url.searchParams.set('variables', profile.variables);
 
-            const resp = await fetch(reqUrl.toString(), {
-                method: 'POST',
-                credentials: 'include',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                body: `f.req=${profile.fReqEncoded}&at=${encodeURIComponent(ctx.atToken)}&`
+            const resp = await fetch(url.toString(), {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store'
             });
-            if (!resp.ok) return null;
-            const target = unwrapBatchExecutePayloads(await resp.text()).find(u => u.rpcId === profile.rpcId);
-            return target ? buildMetricsFromCalibratedTree(target.data, profile.coords, ctx, 'RPC直连', profile.badgeStr) : null;
+            if (!resp.ok || (resp.url && resp.url.includes('accounts.google.com'))) return null;
+
+            const rawText = await resp.text();
+            if (!rawText) return null;
+            const cleaned = rawText.replace(/^\)\]\}'\s*/, '').trim();
+            if (!cleaned) return null;
+
+            let parsed;
+            try {
+                parsed = JSON.parse(cleaned);
+            } catch (_) {
+                return null;
+            }
+
+            const { usageInfo, accountAttrs } = extractGqlUsageAndAttrs(parsed);
+            if (!usageInfo || !Array.isArray(usageInfo.pools)) return null;
+
+            const curPool = usageInfo.pools.find((p) => p && p.poolType === 'GXU_FIVE_HOURLY');
+            const weekPool = usageInfo.pools.find((p) => p && p.poolType === 'GXU_WEEKLY');
+            const current = parsePoolSection(curPool);
+            const weekly = parsePoolSection(weekPool);
+            if (current.pct === null && weekly.pct === null) return null;
+
+            const reg = readAccountRegistry();
+            const prevDomBadge = (reg[ctx.accountId] && reg[ctx.accountId].domBadgeStr) || '';
+            const payload = {
+                accountId: ctx.accountId,
+                slotIndex: ctx.slotIndex,
+                slotTag: ctx.slotTag,
+                email: ctx.email || '',
+                displayLabel: ctx.displayLabel,
+                usageUrl: ctx.usageUrl,
+                appUrl: ctx.appUrl,
+                current,
+                weekly,
+                updatedStr: 'GraphQL静默',
+                badgeStr: mapSubscriptionTierToBadge(usageInfo.subscriptionTier, accountAttrs, prevDomBadge),
+                domBadgeStr: prevDomBadge,
+                timestamp: Date.now()
+            };
+            const isCurrentLiveOwner = ctx.accountId === currentCtx.accountId && Boolean(ctx.email || ctx.gaiaId);
+            publishUsageData(payload, isCurrentLiveOwner);
+            lastProcessedTimestamps.set(payload.accountId, payload.timestamp);
+            return payload;
         } catch (_) {
             return null;
         }
     }
 
-    const IN_VIEWPORT_STEALTH_STYLE = {
-        position: 'fixed', right: '0px', bottom: '0px', width: '320px', height: '220px',
-        opacity: '0.01', pointerEvents: 'none', zIndex: '-1', border: 'none'
-    };
-
-    function cleanupActiveFrame() {
-        if (!activeFrame) return;
-        const frame = activeFrame;
-        activeFrame = null;
-        try { if (frame.contentWindow) frame.contentWindow.stop(); } catch (_) {}
-        try { if (frame.contentDocument) frame.contentDocument.replaceChildren(); } catch (_) {}
-        try { frame.src = 'about:blank'; } catch (_) {}
-        if (frame.parentNode) frame.parentNode.removeChild(frame);
-    }
-
-    function installIdempotentTrustedTypesProxy(win) {
-        if (!win || !win.trustedTypes || !win.trustedTypes.createPolicy || win.__hudTTProxied) return null;
-        win.__hudTTProxied = true;
-        const policyMap = new Map();
-        const origCreate = win.trustedTypes.createPolicy.bind(win.trustedTypes);
-
-        win.trustedTypes.createPolicy = function (name, rules) {
-            if (policyMap.has(name)) return policyMap.get(name);
-            try {
-                const created = origCreate(name, rules);
-                policyMap.set(name, created);
-                return created;
-            } catch (err) {
-                if (policyMap.has('angular#unsafe-bypass')) return policyMap.get('angular#unsafe-bypass');
-                throw err;
-            }
-        };
-
-        const passThroughRules = { createHTML: (s) => s, createScript: (s) => s, createScriptURL: (s) => s };
-        for (const name of ['angular#unsafe-bypass', 'default', 'angular', 'polymer-html-literal']) {
-            try { return win.trustedTypes.createPolicy(name, passThroughRules); } catch (_) {}
-        }
-        return null;
-    }
-
-    function hydrateViaVirtualBlankAsync(rawHtml, ctx) {
+    function syncAccountViaOfficialTab(ctx) {
         return new Promise((resolve) => {
-            if (!rawHtml) return resolve(null);
-
-            cleanupActiveFrame();
-            activeFrame = el('iframe', { style: IN_VIEWPORT_STEALTH_STYLE });
-            document.body.appendChild(activeFrame);
-
-            try {
-                const win = activeFrame.contentWindow;
-                const doc = activeFrame.contentDocument;
-                if (!win || !doc) {
-                    cleanupActiveFrame();
-                    return resolve(null);
-                }
-
-                const hostNonceScript = document.querySelector('script[nonce]');
-                const activeNonce = hostNonceScript ? (hostNonceScript.nonce || hostNonceScript.getAttribute('nonce') || '') : '';
-                let patchedHtml = activeNonce ? rawHtml.replace(/nonce="[^"]*"/g, `nonce="${activeNonce}"`) : rawHtml;
-                const baseTag = /<base\s/i.test(patchedHtml) ? '' : `<base href="${window.location.origin}/">`;
-                patchedHtml = patchedHtml.replace(/<head([^>]*)>/i, `<head$1>${baseTag}`);
-
-                doc.open();
-                try { win.history.replaceState(null, '', ctx.usageUrl); } catch (_) {}
-                const ttPolicy = installIdempotentTrustedTypesProxy(win);
-                doc.write(ttPolicy ? ttPolicy.createHTML(patchedHtml) : patchedHtml);
-                doc.close();
-                try { win.history.replaceState(null, '', ctx.usageUrl); } catch (_) {}
-
-                let settled = false;
-                const finish = (data) => {
-                    if (settled) return;
-                    settled = true;
-                    clearInterval(pollTimer);
-                    clearTimeout(timeoutTimer);
-                    if (data && rawHtml) {
-                        try { calibrateAfInitDataFromHtml(rawHtml, data, ctx.bl); } catch (_) {}
-                    }
-                    cleanupActiveFrame();
-                    resolve(data || null);
-                };
-
-                const pollTimer = setInterval(() => {
-                    if (!activeFrame) return finish(null);
-                    const data = extractMetricsFromDoc(activeFrame.contentDocument, ctx);
-                    if (data) finish(data);
-                }, 150);
-
-                const timeoutTimer = setTimeout(() => {
-                    const finalDoc = activeFrame && activeFrame.contentDocument;
-                    finish(finalDoc ? extractMetricsFromDoc(finalDoc, ctx) : null);
-                }, 8000);
-            } catch (_) {
-                cleanupActiveFrame();
-                resolve(null);
+            if (typeof GM_openInTab !== 'function') {
+                setFooterStatus('请点击「原生页 ↗」手动同步');
+                return resolve(null);
             }
-        });
-    }
 
-    function hydrateAccountInStealthFrameAsync(ctx, fallbackHtml) {
-        if (directIframeBlockedByCSP && fallbackHtml) {
-            return hydrateViaVirtualBlankAsync(fallbackHtml, ctx);
-        }
+            if (!acquireSyncLock(ctx.accountId)) {
+                return resolve(null);
+            }
 
-        return new Promise((resolve) => {
-            cleanupActiveFrame();
+            const startedAt = Date.now();
             let settled = false;
+            let tabHandle = null;
 
-            const finish = (data, switchVirtual = false) => {
+            const finish = (payload) => {
                 if (settled) return;
                 settled = true;
-                clearInterval(pollTimer);
-                clearTimeout(timeoutTimer);
-                window.removeEventListener('message', onMsg);
-                cleanupActiveFrame();
+                clearTimeout(timeoutId);
+                pendingSyncResolvers.delete(ctx.accountId);
+                clearLocalSyncIntent(ctx.slotIndex);
+                releaseSyncLock(ctx.accountId);
 
-                if (switchVirtual && fallbackHtml) {
-                    hydrateViaVirtualBlankAsync(fallbackHtml, ctx).then(resolve);
-                    return;
+                if (tabHandle && typeof tabHandle.close === 'function') {
+                    setTimeout(() => {
+                        try { tabHandle.close(); } catch (_) {}
+                    }, 150);
                 }
-                if (data && fallbackHtml) {
-                    try { calibrateAfInitDataFromHtml(fallbackHtml, data, ctx.bl); } catch (_) {}
-                }
-                resolve(data || null);
+                resolve(payload || null);
             };
 
-            const onMsg = (e) => {
-                if (e.origin !== window.location.origin || !e.data || e.data.type !== 'GEMINI_HUD_DATA' || !e.data.payload) return;
-                finish(Object.assign({}, e.data.payload, {
-                    accountId: ctx.accountId,
-                    slotIndex: ctx.slotIndex,
-                    slotTag: ctx.slotTag,
-                    email: ctx.email || e.data.payload.email,
-                    displayLabel: ctx.displayLabel,
-                    usageUrl: ctx.usageUrl,
-                    appUrl: ctx.appUrl
-                }), false);
-            };
-            window.addEventListener('message', onMsg);
+            pendingSyncResolvers.set(ctx.accountId, { startedAt, resolve: finish });
+            setLocalSyncIntent(ctx);
 
-            activeFrame = el('iframe', {
-                src: `${ctx.usageUrl}?hud_worker=iframe&hud_acc=${encodeURIComponent(ctx.accountId)}&hud_slot=${ctx.slotIndex}&_t=${Date.now()}`,
-                style: IN_VIEWPORT_STEALTH_STYLE
-            });
-            document.body.appendChild(activeFrame);
+            try {
+                // 仅在 GraphQL 签名失效需校准时兜底打开纯净官方页（放在标签栏末尾减少视觉打扰）
+                tabHandle = GM_openInTab(ctx.usageUrl, { active: false, insert: false, setParent: true });
+            } catch (_) {
+                return finish(null);
+            }
 
-            const pollTimer = setInterval(() => {
-                if (!activeFrame) return finish(null, false);
-                if (directIframeBlockedByCSP) return finish(null, true);
-                try {
-                    const doc = activeFrame.contentDocument;
-                    const data = doc && extractMetricsFromDoc(doc, ctx);
-                    if (data) finish(data, false);
-                } catch (_) {
-                    directIframeBlockedByCSP = true;
-                    finish(null, true);
-                }
-            }, 150);
-
-            const timeoutTimer = setTimeout(() => {
-                try {
-                    const finalDoc = activeFrame && activeFrame.contentDocument;
-                    const finalData = finalDoc ? extractMetricsFromDoc(finalDoc, ctx) : null;
-                    if (finalData) return finish(finalData, false);
-                } catch (_) {}
-                finish(null, !!fallbackHtml);
-            }, 6000);
+            const timeoutId = setTimeout(() => finish(null), SYNC_TAB_TIMEOUT_MS);
         });
     }
 
-    function openManualFallbackTab(ctx) {
-        const workerUrl = `${ctx.usageUrl}?hud_worker=tab&hud_acc=${encodeURIComponent(ctx.accountId)}&hud_slot=${ctx.slotIndex}&_t=${Date.now()}`;
-        if (typeof GM_openInTab === 'function') {
-            GM_openInTab(workerUrl, { active: false, insert: true, setParent: true });
-            setTimeout(() => { syncDot.classList.remove('loading'); isSyncing = false; }, 6000);
-        } else {
-            syncDot.classList.remove('loading');
-            setFooterStatus('未授权 GM_openInTab');
-            isSyncing = false;
-        }
-    }
-
-    async function triggerUsageSync(forceBgTab = false) {
+    async function triggerUsageSync({ manual = false } = {}) {
         refreshAccountContextIfNeeded();
         if (isSyncing || isBatchSyncing) return;
-        isSyncing = true;
-        syncDot.classList.add('loading');
 
         const ctx = currentCtx;
-        openUsageLink.href = ctx.usageUrl;
-        setFooterStatus(`同步中 (${ctx.slotTag})...`);
+        if (!manual && !canAutoSyncAccount(ctx.accountId)) {
+            return;
+        }
 
-        if (forceBgTab) return openManualFallbackTab(ctx);
+        isSyncing = true;
+        syncDot.classList.add('loading');
+        popRefreshBtn.classList.add('busy');
+        openUsageLink.href = ctx.usageUrl;
+        setFooterStatus(`静默同步中 (${ctx.slotTag})...`);
+        markAutoSyncAccount(ctx.accountId);
 
         try {
-            const replayData = await tryCalibratedRpcReplay(ctx);
-            if (replayData) {
-                publishUsageData(replayData);
-                renderMetricsToUI(replayData);
-                return;
+            let payload = await trySilentGraphqlSync(ctx);
+            if (!payload && (manual || !lastMetricsData)) {
+                setFooterStatus(`签名校准中 (${ctx.slotTag})...`);
+                payload = await syncAccountViaOfficialTab(ctx);
             }
 
-            let html = '';
-            try {
-                const resp = await fetch(ctx.usageUrl, { credentials: 'include', cache: 'no-store' });
-                if (resp.ok && !resp.url.includes('accounts.google.com')) html = await resp.text();
-            } catch (_) {}
-
-            if (html) {
-                const fastData = parseMetricsFromRawHtml(html, ctx);
-                if (fastData) {
-                    publishUsageData(fastData);
-                    renderMetricsToUI(fastData);
-                    return;
-                }
-            }
-
-            const hydratedData = await hydrateAccountInStealthFrameAsync(ctx, html);
-            if (hydratedData) {
-                publishUsageData(hydratedData);
-                renderMetricsToUI(hydratedData);
+            if (payload) {
+                renderMetricsToUI(payload);
             } else if (!lastMetricsData) {
-                setFooterStatus('同步超时');
+                setFooterStatus('同步失败，请打开「原生页 ↗」校准');
+            } else {
+                const timeStr = (lastMetricsData.timestamp ? new Date(lastMetricsData.timestamp) : new Date()).toTimeString().slice(0, 8);
+                setFooterStatus(`更新于 ${timeStr}`, lastMetricsData.updatedStr || 'GraphQL静默');
             }
         } finally {
             isSyncing = false;
+            popRefreshBtn.classList.remove('busy');
             if (!isBatchSyncing) syncDot.classList.remove('loading');
         }
     }
 
-    // =========================================================================
-    // 6. 全量多账号并发探测与同步引擎
-    // =========================================================================
-    async function probeSlotHtmlAndContext(slotIdx) {
-        try {
-            const resp = await fetch(`${window.location.origin}/u/${slotIdx}/usage`, { credentials: 'include', cache: 'no-store' });
-            if (!resp.ok || (resp.url && resp.url.includes('accounts.google.com'))) return null;
-            const html = await resp.text();
-            if (!html) return null;
-            const wiz = extractWizFromRawHtml(html);
-            if (!wiz.email && !wiz.gaiaId) return null;
-            return { slotCtx: buildContextFromWizAndSlot(wiz, slotIdx), html };
-        } catch (_) {
-            return null;
-        }
-    }
-
-    async function triggerAllAccountsSync() {
+    async function triggerRegisteredAccountsSync() {
         if (isBatchSyncing || isSyncing) return;
         refreshAccountContextIfNeeded();
+        registerAccountVisited(currentCtx);
+
+        const reg = readAccountRegistry();
+        const targets = Object.values(reg)
+            .filter((item) => item && item.accountId && Number.isInteger(item.slotIndex))
+            .sort((a, b) => {
+                if (a.accountId === currentCtx.accountId) return -1;
+                if (b.accountId === currentCtx.accountId) return 1;
+                return (a.slotIndex ?? 99) - (b.slotIndex ?? 99);
+            });
+
+        if (targets.length === 0) {
+            return triggerUsageSync({ manual: true });
+        }
+
         isBatchSyncing = true;
         syncDot.classList.add('loading');
-        syncAllAccountsBtn.classList.add('busy');
-        syncAllAccountsBtn.textContent = '↻ 探测中...';
-        setFooterStatus('全量探测账号中...');
+        syncRegisteredBtn.classList.add('busy');
+
+        const total = targets.length;
+        let done = 0;
+
+        const updateProgress = () => {
+            syncRegisteredBtn.textContent = `↻ ${done}/${total}`;
+            setFooterStatus(`静默同步已登记 ${done}/${total}...`);
+        };
+        updateProgress();
 
         try {
-            const reg = readAccountRegistry();
-            const candidateSlots = new Set([currentCtx.slotIndex]);
-            for (const item of Object.values(reg)) {
-                if (Number.isInteger(item.slotIndex)) candidateSlots.add(item.slotIndex);
-            }
-            for (let i = 0; i <= MAX_PROBE_SLOT; i++) candidateSlots.add(i);
-
-            const probeResults = await Promise.all(Array.from(candidateSlots).sort((a, b) => a - b).map(probeSlotHtmlAndContext));
-            const validTargets = [];
-            const seenAccountIds = new Set();
-
-            for (const res of probeResults) {
-                if (res && res.slotCtx.slotIndex === currentCtx.slotIndex) {
-                    seenAccountIds.add(res.slotCtx.accountId);
-                    validTargets.push(res);
+            for (let i = 0; i < targets.length; i++) {
+                const item = targets[i];
+                const slotCtx = {
+                    accountId: item.accountId,
+                    slotIndex: item.slotIndex,
+                    slotTag: item.slotTag || `u${item.slotIndex}`,
+                    email: item.email || '',
+                    displayLabel: item.displayLabel || item.accountId,
+                    usageUrl: `${window.location.origin}/u/${item.slotIndex}/usage`,
+                    appUrl: `${window.location.origin}/u/${item.slotIndex}/app`
+                };
+                markAutoSyncAccount(slotCtx.accountId);
+                let payload = await trySilentGraphqlSync(slotCtx);
+                if (!payload) {
+                    payload = await syncAccountViaOfficialTab(slotCtx);
+                }
+                done++;
+                if (payload && payload.accountId === currentCtx.accountId) {
+                    renderMetricsToUI(payload);
+                }
+                updateProgress();
+                if (i + 1 < targets.length) {
+                    await new Promise((r) => setTimeout(r, MULTI_SYNC_GAP_MS));
                 }
             }
-            for (const res of probeResults) {
-                if (!res || seenAccountIds.has(res.slotCtx.accountId)) continue;
-                seenAccountIds.add(res.slotCtx.accountId);
-                validTargets.push(res);
-            }
-
-            const total = validTargets.length;
-            let completedCount = 0;
-            const hydrationQueue = [];
-
-            const updateProgressUI = () => {
-                syncAllAccountsBtn.textContent = `↻ 同步 ${completedCount}/${total}`;
-                setFooterStatus(`全量同步 ${completedCount}/${total}...`);
-            };
-            updateProgressUI();
-
-            await Promise.all(validTargets.map(async ({ slotCtx, html }) => {
-                let data = parseMetricsFromRawHtml(html, slotCtx) || (slotCtx.atToken ? await tryCalibratedRpcReplay(slotCtx) : null);
-                if (data) {
-                    completedCount++;
-                    publishUsageData(data);
-                    renderMetricsToUI(data);
-                    updateProgressUI();
-                } else {
-                    hydrationQueue.push({ slotCtx, html });
-                }
-            }));
-
-            for (const item of hydrationQueue) {
-                const newlyCalibrated = parseMetricsFromRawHtml(item.html, item.slotCtx);
-                const finalData = newlyCalibrated || await hydrateAccountInStealthFrameAsync(item.slotCtx, item.html);
-                completedCount++;
-                if (finalData) {
-                    publishUsageData(finalData);
-                    renderMetricsToUI(finalData);
-                }
-                updateProgressUI();
-            }
-
-            setFooterStatus(`全量更新(${total}) · ${new Date().toTimeString().slice(0, 8)}`, '多账号并发同步');
+            setFooterStatus(`已静默同步 ${done}/${total} 个账号 · ${new Date().toTimeString().slice(0, 8)}`, 'GraphQL静默');
             renderMultiAccountList();
         } finally {
             isBatchSyncing = false;
             syncDot.classList.remove('loading');
-            syncAllAccountsBtn.classList.remove('busy');
-            syncAllAccountsBtn.textContent = '↻ 全量同步';
+            syncRegisteredBtn.classList.remove('busy');
+            syncRegisteredBtn.textContent = '↻ 同步已登记';
         }
     }
 
     // =========================================================================
-    // 7. O(1) 状态栏挂载与精准提问发送拦截
+    // 7. 环绕输入框进度环 + 免责声明上方说明条挂载与纯 DOM 发送检测
     // =========================================================================
-    let mountScheduled = false;
+    let activeInputBox = null;
+    let activeRingParent = null;
+    let pillMountKind = '';
+    let ringResizeObserver = null;
 
+    function findInputBoxAndForm() {
+        const textbox = document.querySelector(
+            '[data-test-id="prompt-input"], [data-testid="prompt-input"], form div[role="textbox"][contenteditable="true"]'
+        );
+        if (textbox) {
+            const form = textbox.closest('form');
+            if (form) {
+                const inputBox = Array.from(form.children).find((c) => c.tagName === 'DIV' && c.contains(textbox));
+                if (inputBox) return { form, inputBox };
+                return { form, inputBox: form };
+            }
+        }
+        const legacyBox = document.querySelector(
+            'fieldset.input-area-fieldset, .text-input-field, chat-input .input-area-container'
+        );
+        if (legacyBox) {
+            return { form: legacyBox.closest('form') || legacyBox, inputBox: legacyBox };
+        }
+        return null;
+    }
+
+    function findDisclaimerParagraph(anchorEl) {
+        const disclaimerPattern = /Gemini\s*是一款\s*AI|未必正确|double-check|can make mistakes|inaccurate info|AI\s*tool|可能会出错/i;
+        let scope = anchorEl && anchorEl.parentElement;
+        for (let depth = 0; depth < 5 && scope && scope !== document.body; depth++) {
+            const paragraphs = Array.from(scope.querySelectorAll('p')).filter((p) => {
+                if (anchorEl && anchorEl.contains(p)) return false;
+                const txt = (p.textContent || '').trim();
+                return txt.length >= 6 && txt.length <= 160;
+            });
+            const matched = paragraphs.find((p) => disclaimerPattern.test(p.textContent || ''));
+            if (matched) return matched;
+            scope = scope.parentElement;
+        }
+        return null;
+    }
+
+    function buildCcwRoundedRectPath(x, y, w, h, r) {
+        const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+        if (rr <= 0.01) {
+            return `M ${x} ${y} V ${y + h} H ${x + w} V ${y} Z`;
+        }
+        return [
+            `M ${x + rr} ${y}`,
+            `A ${rr} ${rr} 0 0 0 ${x} ${y + rr}`,
+            `V ${y + h - rr}`,
+            `A ${rr} ${rr} 0 0 0 ${x + rr} ${y + h}`,
+            `H ${x + w - rr}`,
+            `A ${rr} ${rr} 0 0 0 ${x + w} ${y + h - rr}`,
+            `V ${y + rr}`,
+            `A ${rr} ${rr} 0 0 0 ${x + w - rr} ${y}`,
+            `H ${x + rr}`,
+            'Z'
+        ].join(' ');
+    }
+
+    let lastRingGeomKey = '';
+
+    function updateRingGeometry() {
+        if (!activeInputBox || !activeInputBox.isConnected || !ringHost.isConnected || !activeRingParent) return;
+        const w = activeInputBox.offsetWidth;
+        const h = activeInputBox.offsetHeight;
+        if (w < 20 || h < 20) return;
+
+        const pad = 1;
+        const strokeW = 2.25;
+        const boxStyle = getComputedStyle(activeInputBox);
+        const boxRadius = parseFloat(boxStyle.borderRadius) || 28;
+
+        const svgW = w + pad * 2;
+        const svgH = h + pad * 2;
+        const inset = strokeW / 2;
+        const rectW = Math.max(0, svgW - strokeW);
+        const rectH = Math.max(0, svgH - strokeW);
+        const rx = Math.max(0, Math.min(boxRadius + pad - inset, rectW / 2, rectH / 2));
+
+        let leftPx = -pad;
+        let topPx = -pad;
+        if (activeRingParent !== activeInputBox) {
+            const boxRect = activeInputBox.getBoundingClientRect();
+            const parentRect = activeRingParent.getBoundingClientRect();
+            const parentStyle = getComputedStyle(activeRingParent);
+            const bLeft = parseFloat(parentStyle.borderLeftWidth) || 0;
+            const bTop = parseFloat(parentStyle.borderTopWidth) || 0;
+            leftPx = Math.round((boxRect.left - parentRect.left - bLeft - pad) * 10) / 10;
+            topPx = Math.round((boxRect.top - parentRect.top - bTop - pad) * 10) / 10;
+        }
+
+        const geomKey = `${leftPx},${topPx},${svgW},${svgH},${rx}`;
+        if (geomKey === lastRingGeomKey) return;
+        lastRingGeomKey = geomKey;
+
+        ringHost.style.left = `${leftPx}px`;
+        ringHost.style.top = `${topPx}px`;
+        ringHost.style.width = `${svgW}px`;
+        ringHost.style.height = `${svgH}px`;
+
+        ringSvg.setAttribute('width', String(svgW));
+        ringSvg.setAttribute('height', String(svgH));
+        ringSvg.setAttribute('viewBox', `0 0 ${svgW} ${svgH}`);
+
+        const d = buildCcwRoundedRectPath(inset, inset, rectW, rectH, rx);
+        ringTrack.setAttribute('d', d);
+        ringProgress.setAttribute('d', d);
+    }
+
+    function observeRingTarget(inputBox, ringParent) {
+        if (ringResizeObserver) {
+            ringResizeObserver.disconnect();
+            ringResizeObserver = null;
+        }
+        if (typeof ResizeObserver === 'function' && inputBox) {
+            ringResizeObserver = new ResizeObserver(() => updateRingGeometry());
+            ringResizeObserver.observe(inputBox);
+            if (ringParent && ringParent !== inputBox) ringResizeObserver.observe(ringParent);
+        }
+    }
+
+    let mountScheduled = false;
     function mountIntoInputBar() {
         mountScheduled = false;
-        if (!pillHost.isConnected) {
-            const leadingWrapper = document.querySelector(
-                'fieldset.input-area-fieldset .leading-actions-wrapper, ' +
-                '.text-input-field .leading-actions-wrapper, ' +
-                'chat-input .input-area-container .leading-actions-wrapper, ' +
-                'div[role="textbox"] ~ * .leading-actions-wrapper, ' +
-                'footer .input-buttons-wrapper-bottom, ' +
-                'fieldset div[class*="leading-actions"]'
-            );
-            if (leadingWrapper) leadingWrapper.appendChild(pillHost);
+        syncThemeClasses();
+
+        const found = findInputBoxAndForm();
+        if (found) {
+            const { form, inputBox } = found;
+
+            // 1. 挂载环绕输入框的进度环
+            const formPos = getComputedStyle(form).position;
+            const desiredRingParent = (form !== inputBox && formPos !== 'static') ? form : inputBox;
+            if (!ringHost.isConnected || activeInputBox !== inputBox || activeRingParent !== desiredRingParent) {
+                if (desiredRingParent === inputBox && getComputedStyle(inputBox).position === 'static') {
+                    inputBox.style.position = 'relative';
+                }
+                desiredRingParent.appendChild(ringHost);
+                activeInputBox = inputBox;
+                activeRingParent = desiredRingParent;
+                lastRingGeomKey = '';
+                observeRingTarget(inputBox, desiredRingParent);
+                updateRingVisual(lastRingPct, lastRingLevel);
+            }
+            updateRingGeometry();
+
+            // 2. 挂载说明条到免责声明上方（如免责声明尚未出现则先紧贴 <form> 下方，出现后自动迁至其上方）
+            const disclaimerP = findDisclaimerParagraph(form);
+            if (disclaimerP && disclaimerP.parentElement) {
+                const pParent = disclaimerP.parentElement;
+                const pStyle = getComputedStyle(pParent);
+                const isHorizontalFlex = pStyle.display.includes('flex') && pStyle.flexDirection.startsWith('row');
+                const insertParent = isHorizontalFlex && pParent.parentElement ? pParent.parentElement : pParent;
+                const insertRef = isHorizontalFlex && pParent.parentElement ? pParent : disclaimerP;
+
+                if (!pillHost.isConnected || pillMountKind !== 'disclaimer' || pillHost.nextElementSibling !== insertRef) {
+                    insertParent.insertBefore(pillHost, insertRef);
+                    pillMountKind = 'disclaimer';
+                }
+                const dStyle = getComputedStyle(disclaimerP);
+                const dTopGap = (parseFloat(dStyle.marginTop) || 0) + (parseFloat(dStyle.paddingTop) || 0);
+                pillHost.style.marginTop = '3px';
+                pillHost.style.marginBottom = dTopGap > 5 ? `${-Math.min(Math.floor(dTopGap - 4), 8)}px` : '1px';
+            } else if (!pillHost.isConnected && form.parentElement) {
+                form.parentElement.insertBefore(pillHost, form.nextSibling);
+                pillHost.style.marginTop = '3px';
+                pillHost.style.marginBottom = '0px';
+                pillMountKind = 'form-after';
+            }
         }
+
         if (!popoverHost.isConnected && document.body) {
             document.body.appendChild(popoverHost);
         }
         refreshAccountContextIfNeeded();
     }
 
+    let lastDisclaimerProbeAt = 0;
     const domObserver = new MutationObserver(() => {
-        if (pillHost.isConnected && popoverHost.isConnected) return;
+        const disconnected = !pillHost.isConnected
+            || !ringHost.isConnected
+            || !popoverHost.isConnected
+            || !activeInputBox
+            || !activeInputBox.isConnected;
+        const shouldProbeDisclaimer = !disconnected
+            && pillMountKind !== 'disclaimer'
+            && (Date.now() - lastDisclaimerProbeAt > 1000);
+        if (!disconnected && !shouldProbeDisclaimer) return;
+        if (shouldProbeDisclaimer) lastDisclaimerProbeAt = Date.now();
         if (!mountScheduled) {
             mountScheduled = true;
             requestAnimationFrame(mountIntoInputBar);
         }
     });
-    domObserver.observe(document.body, { childList: true, subtree: true });
+    if (document.body) {
+        domObserver.observe(document.body, { childList: true, subtree: true });
+    }
     mountIntoInputBar();
 
+    // 纯 DOM 交互检测（完全不劫持 XHR / fetch）
     let sendDebounceTimer = null;
-    function schedulePostSendRefresh(delayMs = 1200) {
+    function schedulePostSendRefresh(delayMs = 2500) {
         if (!config.refreshOnSend) return;
         if (sendDebounceTimer) clearTimeout(sendDebounceTimer);
-        sendDebounceTimer = setTimeout(() => triggerUsageSync(false), delayMs);
+        sendDebounceTimer = setTimeout(() => triggerUsageSync({ manual: false }), delayMs);
+    }
+
+    function isGeneratingNow() {
+        if (document.querySelector(
+            '[data-test-id*="stop"], [data-testid*="stop"], ' +
+            '[data-mat-icon-name="stop"], .stop-icon, ' +
+            'button[aria-label*="Stop" i], button[aria-label*="停止"]'
+        )) {
+            return true;
+        }
+        const form = document.querySelector('[data-test-id="prompt-input"], [data-testid="prompt-input"]')?.closest('form');
+        if (form) {
+            for (const btn of form.querySelectorAll('button')) {
+                const txt = (btn.textContent || '').trim();
+                if (txt === 'stop' || txt === 'stop_circle') return true;
+            }
+        }
+        return false;
     }
 
     let answerWatchTimer = null;
@@ -1750,30 +2073,33 @@
 
         answerWatchTimer = setInterval(() => {
             const elapsed = Date.now() - startAt;
-            const isGenerating = !!document.querySelector(
-                '[data-mat-icon-name="stop"], button[aria-label*="Stop"], button[aria-label*="停止"], .stop-icon'
-            );
+            const generating = isGeneratingNow();
 
-            if (isGenerating) {
+            if (generating) {
                 seenGenerating = true;
             } else if (seenGenerating) {
                 clearInterval(answerWatchTimer);
                 answerWatchTimer = null;
-                schedulePostSendRefresh(1200);
-            } else if (elapsed > 10000) {
+                schedulePostSendRefresh(2500);
+            } else if (elapsed > 6000) {
+                // 极短回复或后台标签节流导致错过 stop 按钮出现时，做一次带冷却保护的静默刷新兜底
                 clearInterval(answerWatchTimer);
                 answerWatchTimer = null;
+                schedulePostSendRefresh(1500);
             }
 
             if (elapsed > 300000) {
                 clearInterval(answerWatchTimer);
                 answerWatchTimer = null;
             }
-        }, 300);
+        }, 350);
     }
 
     function isSendButtonElement(btn) {
         if (!btn) return false;
+        const testId = btn.getAttribute('data-test-id') || btn.getAttribute('data-testid') || '';
+        if (testId === 'send-button') return true;
+
         if (
             btn.closest('bard-mode-switcher, [data-test-id*="bard-mode"], [data-test-id*="model"], speech-dictation-mic-button') ||
             btn.hasAttribute('aria-haspopup') ||
@@ -1782,7 +2108,9 @@
             return false;
         }
         const aria = (btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('mattooltip') || '');
+        const inPromptForm = !!(btn.closest('form') && btn.closest('form').querySelector('[data-test-id="prompt-input"], [data-testid="prompt-input"]'));
         return (
+            (inPromptForm && btn.type === 'submit') ||
             btn.classList.contains('send-button') ||
             !!btn.closest('send-button, .send-button-container') ||
             !!btn.querySelector('[data-mat-icon-name="send"], .send-button-icon') ||
@@ -1791,7 +2119,7 @@
     }
 
     window.addEventListener('click', (e) => {
-        setTimeout(refreshAccountContextIfNeeded, 120);
+        setTimeout(refreshAccountContextIfNeeded, 150);
         if (!config.refreshOnSend || !e.target || typeof e.target.closest !== 'function') return;
         const btn = e.target.closest('button');
         if (btn && isSendButtonElement(btn)) {
@@ -1799,39 +2127,46 @@
         }
     }, true);
 
+    window.addEventListener('submit', (e) => {
+        if (!config.refreshOnSend || !e.target || typeof e.target.querySelector !== 'function') return;
+        if (e.target.querySelector('[data-test-id="prompt-input"], [data-testid="prompt-input"]')) {
+            waitForAnswerCompletion();
+        }
+    }, true);
+
     window.addEventListener('keydown', (e) => {
         if (!config.refreshOnSend) return;
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target && typeof e.target.closest === 'function') {
-            const editor = e.target.closest('.ql-editor, rich-textarea');
+            const editor = e.target.closest('[data-test-id="prompt-input"], [data-testid="prompt-input"], div[role="textbox"], .ql-editor, rich-textarea');
             if (editor && editor.textContent.trim().length > 0) {
                 waitForAnswerCompletion();
             }
         }
     }, true);
 
-    if (pageWin.XMLHttpRequest && !pageWin.XMLHttpRequest.__geminiHudHooked) {
-        const origOpen = pageWin.XMLHttpRequest.prototype.open;
-        pageWin.XMLHttpRequest.prototype.open = function (method, url) {
-            if (typeof url === 'string' && url.includes('StreamGenerate')) {
-                this.addEventListener('loadend', () => schedulePostSendRefresh(1200));
-            }
-            return origOpen.apply(this, arguments);
-        };
-        pageWin.XMLHttpRequest.__geminiHudHooked = true;
-    }
-
     let autoRefreshTimer = null;
     function setupAutoRefresh() {
         if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
-        if (config.intervalSec > 0) {
+        if (config.intervalSec >= 300) {
             autoRefreshTimer = setInterval(() => {
-                if (document.visibilityState === 'visible') triggerUsageSync(false);
+                if (document.visibilityState === 'visible') triggerUsageSync({ manual: false });
             }, config.intervalSec * 1000);
         }
     }
 
-    loadCachedDataForCurrentAccount();
+    // 初始加载：先秒级渲染本地缓存；若无缓存、已过重置时间或缓存超过 60 秒，静默刷新一次
+    const cached = loadCachedDataForCurrentAccount();
     renderMultiAccountList();
-    triggerUsageSync(false);
     setupAutoRefresh();
+
+    const nowInit = Date.now();
+    const shouldInitialSync = !cached
+        || !cached.timestamp
+        || (nowInit - cached.timestamp >= 60000)
+        || (cached.current && cached.current.resetAt && nowInit >= cached.current.resetAt)
+        || (cached.weekly && cached.weekly.resetAt && nowInit >= cached.weekly.resetAt);
+
+    if (shouldInitialSync) {
+        triggerUsageSync({ manual: false });
+    }
 })();
